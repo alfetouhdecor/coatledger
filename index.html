@@ -7,7 +7,18 @@
 @media print { #account, #account-nav { display:none!important; } }
 </style>
 
-<section id="account">
+<style>
+[hidden]{display:none!important}
+body{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f4f6f5;color:#172b22}
+header,main{max-width:1200px}header{border-bottom:1px solid #dce3df}header strong{font-size:22px;letter-spacing:-.8px}
+button{font-weight:600;padding:11px 17px}button:disabled{opacity:.55;cursor:not-allowed}button:focus-visible,input:focus-visible{outline:3px solid #8bb9a2;outline-offset:2px}
+section{box-shadow:0 3px 14px #193a2410}h2{letter-spacing:-.6px}
+body.signed-in .hero{display:none}body.signed-in #account{max-width:none;margin:8px 0 24px;background:#183c2c;color:#fff;padding:28px}body.signed-in #account p{color:#c7dbcf}body.signed-in #account-title{font-size:30px;margin:8px 0}body.signed-in #user-dashboard h3{font-weight:500;font-size:14px;color:#c7dbcf;margin:0}body.signed-in #user-dashboard button{background:white;color:#214e39;margin-right:8px}body.signed-in #sign-out{background:transparent;color:white;border:1px solid #87a695}
+.workspace-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:20px 0}.workspace-stats div{border:1px solid #567768;border-radius:10px;padding:14px}.workspace-stats strong{display:block;font-size:26px;margin-top:6px}.workspace-stats small{color:#c7dbcf}
+#saved-list article{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-top:1px solid #e2e8e3;flex-wrap:wrap}#saved-list article p{margin:4px 0;font-size:14px}#saved-list article strong{font-size:16px}.estimate-actions{display:flex;gap:8px;flex-wrap:wrap}.delete-estimate{color:#a12727;background:#fff;border:1px solid #e6c6c6}#saved-estimates h2{margin:0}#demo hr{border:0;border-top:1px solid #dce3df;margin:24px 0}#demo output{color:#214e39}#save-estimate{margin-left:8px}#save-status:empty{display:none}
+@media(max-width:600px){header,main{padding:16px}section{padding:18px}header small{display:none}body.signed-in #account{padding:20px}#save-estimate{margin:8px 0}}
+@media print{#account,#saved-estimates,#pro,#save-status{display:none!important}body{background:white}section{box-shadow:none}}
+</style><section id="account">
   <h2 id="account-title">Welcome to CoatLedger</h2>
   <div id="auth-fields">
     <label>Email address</label>
@@ -18,9 +29,9 @@
     <button id="sign-up">Create account</button>
   </div>
   <div id="user-dashboard" hidden>
-    <h3>Your dashboard</h3>
+    <h3>ESTIMATING WORKSPACE</h3>
     <p id="user-email"></p>
-    <button id="new-estimate">New estimate</button>
+    <div class="workspace-stats"><div><small>Recent saved estimates</small><strong id="estimate-count">—</strong></div><div><small>Account</small><strong style="font-size:19px">Signed in</strong></div></div><button id="new-estimate">+ New estimate</button><button id="view-estimates">View saved estimates</button>
     <button id="sign-out">Log out</button>
   </div>
   <p id="auth-status" role="status"></p>
@@ -46,6 +57,7 @@ nav.onclick = () => $('account').scrollIntoView({behavior:'smooth'});
 document.querySelector('header').append(nav);
 
 function render(session) {
+  document.body.classList.toggle('signed-in',!!session);
   $('auth-fields').hidden = !!session;
   $('user-dashboard').hidden = !session;
   $('user-email').textContent = session?.user?.email || '';
@@ -114,7 +126,7 @@ function syncEstimates(session){
  if(id===currentOwner)return;
  if(currentOwner){$('form').reset();$('form').dispatchEvent(new Event('input'));}
  currentOwner=id;selectedEstimate=null;listVersion++;
- $('saved-list').replaceChildren();
+ $('saved-list').replaceChildren();$('estimate-count').textContent='—';
  $('saved-estimates').hidden=!id;$('save-estimate').hidden=!id;
  $('save-estimate').textContent='Save to my account';$('save-status').textContent='';
  if(id)setTimeout(loadSaved,0);
@@ -125,11 +137,12 @@ async function loadSaved(){
  const {data,error}=await supabase.from('estimates').select('id,customer,project,inputs,updated_at').eq('user_id',currentOwner).order('updated_at',{ascending:false}).limit(100);
  if(version!==listVersion)return;
  $('saved-list').replaceChildren();
- $('saved-status').textContent=error?error.message:(data.length+' saved estimates');
+ $('saved-status').textContent=error?error.message:(data.length? 'Showing '+data.length+' recent estimates':'No estimates yet. Create your first estimate.');
+ $('estimate-count').textContent=error?'—':String(data.length);
  if(error)return;
  for(const item of data){
-  const row=document.createElement('p');
-  const name=document.createElement('span');name.textContent=(item.project||'Untitled')+' — '+(item.customer||'No customer')+' ';
+  const row=document.createElement('article');
+  const info=document.createElement('div');const name=document.createElement('strong');name.textContent=item.project||'Untitled estimate';const detail=document.createElement('p');detail.textContent=(item.customer||'No customer')+' · '+new Date(item.updated_at).toLocaleDateString();info.append(name,detail);
   const open=document.createElement('button');open.textContent='Open / edit';
   open.onclick=()=>{
    selectedEstimate=item.id;$('customer').value=item.customer;$('project').value=item.project;
@@ -137,7 +150,21 @@ async function loadSaved(){
    $('form').dispatchEvent(new Event('input'));$('save-estimate').textContent='Update estimate';
    $('demo').scrollIntoView({behavior:'smooth'});
   };
-  row.append(name,open);$('saved-list').append(row);
+  const remove=document.createElement('button');remove.className='delete-estimate';remove.textContent='Delete';
+  remove.onclick=async()=>{
+   if(!currentOwner||!confirm('Delete this estimate permanently?'))return;
+   const owner=currentOwner;remove.disabled=true;
+   try{
+    const {data,error}=await supabase.from('estimates').delete().eq('id',item.id).eq('user_id',owner).select('id');
+    if(owner!==currentOwner)return;
+    if(error||!data?.length){$('saved-status').textContent=error?.message||'Estimate could not be deleted.';return;}
+    if(selectedEstimate===item.id){selectedEstimate=null;$('form').reset();$('form').dispatchEvent(new Event('input'));$('save-estimate').textContent='Save to my account';$('save-status').textContent='';}
+    await loadSaved();
+   }catch(e){if(owner===currentOwner)$('saved-status').textContent='Could not delete estimate. Try again.';}
+   finally{remove.disabled=false;}
+  };
+  const actions=document.createElement('div');actions.className='estimate-actions';actions.append(open,remove);
+  row.append(info,actions);$('saved-list').append(row);
  }
 }
 $('save-estimate').onclick=async()=>{
@@ -160,6 +187,8 @@ $('new-estimate').onclick=()=>{
  selectedEstimate=null;$('form').reset();$('form').dispatchEvent(new Event('input'));
  $('save-estimate').textContent='Save to my account';$('save-status').textContent='';$('demo').scrollIntoView({behavior:'smooth'});
 };
+
+$('view-estimates').onclick=()=>$('saved-estimates').scrollIntoView({behavior:'smooth'});
 
 supabase.auth.onAuthStateChange((_event, session) => {render(session);syncEstimates(session);});
 
