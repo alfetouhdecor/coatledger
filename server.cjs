@@ -54,6 +54,16 @@ async function processSubscriptionEvent(event){
  if(event.event_type==='transaction.completed'&&isTxn(data.id)){
   const bindings=await rows('checkout_bindings?select=user_id&transaction_id=eq.'+encodeURIComponent(data.id));
   if(bindings.length)await reconcileTransaction(data.id,bindings[0].user_id);
+  else if(data.origin==='subscription_recurring'&&isSub(data.subscription_id)){
+   // Renewals create new transactions, not new checkout bindings.
+   const owned=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.subscription_id)+'&environment=eq.sandbox&price_id=eq.'+encodeURIComponent(price));
+   if(owned.length===1){
+    const txn=await paddleGet('transactions/'+data.id);
+    if(txn.id===data.id&&txn.origin==='subscription_recurring'&&txn.status==='completed'&&txn.subscription_id===data.subscription_id&&hasPrice(txn)){
+     await refreshSubscription(data.subscription_id,owned[0].user_id);
+    }
+   }
+  }
  }else if(event.event_type.startsWith('subscription.')&&isSub(data.id)){
   const existing=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.id)+'&environment=eq.sandbox');
   if(existing.length)await refreshSubscription(data.id,existing[0].user_id);
