@@ -26,9 +26,9 @@ body.signed-in .hero{display:none}body.signed-in #account{max-width:none;margin:
     <label>Password</label>
     <input id="auth-password" type="password" placeholder="Your password">
     <button id="sign-in">Sign in</button>
-    <button id="sign-up">Create account</button>
+    <button id="sign-up">Create account</button><p><button id="forgot-password" type="button" style="background:transparent;color:#214e39;padding:6px 0;text-decoration:underline">Forgot password?</button></p>
   </div>
-  <div id="user-dashboard" hidden>
+  <div id="recovery-fields" hidden><label for="new-password">New password</label><input id="new-password" type="password" autocomplete="new-password" minlength="8"><label for="confirm-password">Confirm new password</label><input id="confirm-password" type="password" autocomplete="new-password" minlength="8"><button id="update-password">Set new password</button><button id="cancel-recovery">Cancel</button></div><div id="user-dashboard" hidden>
     <h3>ESTIMATING WORKSPACE</h3>
     <p id="user-email"></p>
     <div class="workspace-stats"><div><small>Recent saved estimates</small><strong id="estimate-count">—</strong></div><div><small>Account</small><strong style="font-size:19px">Signed in</strong></div></div><button id="new-estimate">+ New estimate</button><button id="view-estimates">View saved estimates</button>
@@ -47,6 +47,7 @@ const supabase = createClient(
 
 const $ = id => document.getElementById(id);
 const status = $('auth-status');
+let recovering=false;
 
 document.querySelector('main').prepend($('account'));
 
@@ -57,6 +58,8 @@ nav.onclick = () => $('account').scrollIntoView({behavior:'smooth'});
 document.querySelector('header').append(nav);
 
 function render(session) {
+  if(recovering && session){document.body.classList.remove('signed-in');$('auth-fields').hidden=true;$('user-dashboard').hidden=true;$('recovery-fields').hidden=false;$('account-title').textContent='Choose a new password';nav.textContent='Reset password';return;}
+  $('recovery-fields').hidden=true;
   document.body.classList.toggle('signed-in',!!session);
   $('auth-fields').hidden = !!session;
   $('user-dashboard').hidden = !session;
@@ -190,11 +193,45 @@ $('new-estimate').onclick=()=>{
 
 $('view-estimates').onclick=()=>$('saved-estimates').scrollIntoView({behavior:'smooth'});
 
-supabase.auth.onAuthStateChange((_event, session) => {render(session);syncEstimates(session);});
+$('forgot-password').onclick=async()=>{
+ const email=$('auth-email').value.trim();
+ if(!email||!$('auth-email').checkValidity()){status.textContent='Enter your email address first.';$('auth-email').focus();return;}
+ $('forgot-password').disabled=true;
+ try{
+ const {error}=await supabase.auth.resetPasswordForEmail(email,{redirectTo:'https://coatledger.onrender.com/'});
+ status.textContent=error?'Unable to send reset email. Please try again later.':'If an account exists for this email, a reset link will be sent. Check your inbox and spam.';
+ }catch{status.textContent='Could not send reset request. Try again.';}
+ finally{$('forgot-password').disabled=false;}
+};
+$('update-password').onclick=async()=>{
+ if(!recovering)return;
+ const password=$('new-password').value;
+ if(password.length<8||password!==$('confirm-password').value){status.textContent='Use at least 8 characters and enter matching passwords.';return;}
+ $('update-password').disabled=true;
+ try{
+ const {error}=await supabase.auth.updateUser({password});
+ if(error){status.textContent=error.message;return;}
+ $('new-password').value='';$('confirm-password').value='';
+ const result=await supabase.auth.signOut();
+ recovering=false;render(null);syncEstimates(null);
+ status.textContent=result.error?'Password updated. Please reload and sign in again.':'Password updated. Sign in using your new password.';
+ }catch{status.textContent='Could not finish the reset. Please try again.';}
+ finally{$('update-password').disabled=false;}
+};
+$('cancel-recovery').onclick=async()=>{
+ const {error}=await supabase.auth.signOut();
+ if(error){status.textContent=error.message;return;}
+ recovering=false;render(null);syncEstimates(null);status.textContent='Password reset cancelled.';
+};
+supabase.auth.onAuthStateChange((event,session)=>{
+ if(event==='PASSWORD_RECOVERY'){recovering=true;status.textContent='Enter and confirm your new password.';}
+ if(event==='SIGNED_OUT')recovering=false;
+ render(session);syncEstimates(recovering?null:session);
+});
 
 const {data,error} = await supabase.auth.getSession();
 render(data.session);
-syncEstimates(data.session);
+syncEstimates(recovering?null:data.session);
 if(error) status.textContent = error.message;
 </script>
 
