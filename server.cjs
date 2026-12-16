@@ -64,6 +64,34 @@ async function processSubscriptionEvent(event){
  }
 }
 
+async function openBillingPortal(user,res){
+ const email=String(user.email||'').trim().toLowerCase();
+ if(!email)return send(res,403,{error:'Confirmed billing email required'});
+ const owned=await rows('subscriptions?select=paddle_subscription_id,status&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.sandbox&price_id=eq.'+encodeURIComponent(price)+'&order=updated_at.desc&limit=50');
+ if(!owned.length)return send(res,404,{error:'No billing history yet. Complete a test checkout first.'});
+ const ordered=owned.slice().sort((a,b)=>Number(['active','trialing','past_due','paused'].includes(b.status))-Number(['active','trialing','past_due','paused'].includes(a.status)));
+ let selected=null;const checked=new Map();
+ for(const row of ordered){
+  if(!isSub(row.paddle_subscription_id))continue;
+  const sub=await paddleGet('subscriptions/'+row.paddle_subscription_id);
+  if(sub.id!==row.paddle_subscription_id||!hasPrice(sub)||!/^ctm_[a-z0-9]{26}$/.test(sub.customer_id||''))continue;
+  if(!checked.has(sub.customer_id)){
+   const customer=await paddleGet('customers/'+sub.customer_id);
+   checked.set(sub.customer_id,customer.id===sub.customer_id&&String(customer.email||'').trim().toLowerCase()===email);
+  }
+  // A user-editable checkout email alone cannot authorize a customer-wide portal.
+  if(checked.get(sub.customer_id)){selected=sub.customer_id;break;}
+ }
+ if(!selected)return send(res,403,{error:'Your billing email does not match your verified CoatLedger email. Use the subscription management link in your Paddle receipt instead.'});
+ const response=await fetch('https://sandbox-api.paddle.com/customers/'+selected+'/portal-sessions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(15000)});
+ if(response.status===403||response.status===401)return send(res,503,{error:'Billing portal permission is not enabled yet. Please use your Paddle receipt or contact support.'});
+ if(!response.ok)return send(res,502,{error:'Billing portal temporarily unavailable'});
+ const {data}=await response.json();
+ let url;try{url=new URL(data?.urls?.general?.overview);}catch{return send(res,502,{error:'Invalid billing portal response'});}
+ if(data.customer_id!==selected||url.protocol!=='https:'||url.hostname!=='sandbox-customer-portal.paddle.com'||url.username||url.password||url.port||!url.searchParams.get('token'))return send(res,502,{error:'Invalid billing portal response'});
+ return send(res,200,{url:url.href,mode:'sandbox'});
+}
+
 async function createCheckout(req,res,syncOnly=false){
  if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
  res.setHeader('Access-Control-Allow-Origin',origin);
@@ -80,6 +108,7 @@ async function createCheckout(req,res,syncOnly=false){
   if(!auth.ok)return send(res,401,{error:'Sign in again'});
   const user=await auth.json();
   if(!user.id||!user.email_confirmed_at)return send(res,403,{error:'Confirmed account required'});
+  if(syncOnly==='portal')return await openBillingPortal(user,res);
   if(syncOnly)return send(res,200,await syncAccount(user.id));
   const synced=await syncAccount(user.id);
   if(synced.pro)return send(res,409,{error:'Account already has a test subscription'});
@@ -98,6 +127,7 @@ http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
  if(path==='/api/checkout')return createCheckout(req,res);
  if(path==='/api/subscription/sync')return createCheckout(req,res,true);
+ if(path==='/api/subscription/portal')return createCheckout(req,res,'portal');
  if(req.method==='GET' && (path==='/' || path==='/health')) return send(res,200,{service:'coatledger-api',mode:'sandbox',webhookConfigured:!!secret,checkoutConfigured:checkoutConfigured()});
  if(req.method!=='POST' || path!=='/api/paddle/webhook') return send(res,404,{error:'Not found'});
  if(!secret) return send(res,503,{error:'Webhook secret not configured'});
