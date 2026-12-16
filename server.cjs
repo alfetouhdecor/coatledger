@@ -102,6 +102,60 @@ async function openBillingPortal(user,res){
  return send(res,200,{url:url.href,mode:'sandbox'});
 }
 
+const checkoutLocks=new Set();
+const blockingStatus=s=>['active','trialing','past_due','paused'].includes(s);
+async function listPaddle(path){
+ const result=await fetch('https://sandbox-api.paddle.com/'+path,{headers:{Authorization:'Bearer '+paddleKey},signal:AbortSignal.timeout(10000)});
+ if(!result.ok)throw Error('Paddle list status '+result.status);
+ const page=await result.json();
+ if(!Array.isArray(page.data)||page.meta?.pagination?.has_more!==false)throw Error('Unable to verify all billing records');
+ return page.data;
+}
+async function guardedCheckout(user,res){
+ const email=String(user.email||'').trim().toLowerCase();
+ if(!email)return send(res,403,{error:'Confirmed email required'});
+ const locks=['owner:'+user.id,'email:'+email];
+ if(locks.some(k=>checkoutLocks.has(k)))return send(res,409,{error:'Checkout already being prepared. Please retry shortly.'});
+ locks.forEach(k=>checkoutLocks.add(k));
+ try{
+  const synced=await syncAccount(user.id);
+  const existingMessage={error:'An existing Pro subscription needs your attention. Use Manage subscription or your Paddle receipt instead of purchasing again.'};
+  if(synced.pro||synced.statuses.some(blockingStatus))return send(res,409,existingMessage);
+  const customers=await listPaddle('customers?email='+encodeURIComponent(email)+'&status=active,archived&per_page=200');
+  for(const customer of customers){
+   if(!/^ctm_[a-z0-9]{26}$/.test(customer.id)||String(customer.email||'').trim().toLowerCase()!==email)throw Error('Invalid customer lookup');
+   const subscriptions=await listPaddle('subscriptions?customer_id='+encodeURIComponent(customer.id)+'&status=active,trialing,past_due,paused&per_page=200');
+   if(subscriptions.some(s=>blockingStatus(s.status)&&hasPrice(s)))return send(res,409,existingMessage);
+  }
+  const bindings=await rows('checkout_bindings?select=transaction_id&user_id=eq.'+encodeURIComponent(user.id)+'&order=created_at.desc&limit=100');
+  if(bindings.length>=100)throw Error('Too many checkout records to verify');
+  const pending=[];
+  for(const b of bindings){
+   if(!isTxn(b.transaction_id))throw Error('Invalid checkout binding');
+   const txn=await paddleGet('transactions/'+b.transaction_id);
+   if(txn.id!==b.transaction_id)throw Error('Invalid transaction lookup');
+   if(!hasPrice(txn))continue;
+   if(['paid','billed','past_due'].includes(txn.status)||(txn.status==='completed'&&!isSub(txn.subscription_id)))return send(res,409,{error:'A payment is being processed. Refresh subscription status before retrying.'});
+   if(['draft','ready'].includes(txn.status)){
+    if(txn.customer_id){
+     const customer=await paddleGet('customers/'+txn.customer_id);
+     if(customer.id!==txn.customer_id||String(customer.email||'').trim().toLowerCase()!==email)return send(res,409,{error:'An earlier checkout uses a different billing email. Contact support before starting another.'});
+    }
+    pending.push(txn.id);
+   }
+  }
+  if(pending.length>1)return send(res,409,{error:'Multiple unfinished checkouts exist. Contact support before starting another.'});
+  if(pending.length===1)return send(res,200,{transactionId:pending[0],mode:'sandbox'});
+  const customer=customers.find(c=>c.status==='active');
+  const result=await fetch('https://sandbox-api.paddle.com/transactions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:JSON.stringify({items:[{price_id:price,quantity:1}],collection_mode:'automatic',...(customer?{customer_id:customer.id}:{})}),signal:AbortSignal.timeout(15000)});
+  if(!result.ok)return send(res,502,{error:'Could not create sandbox checkout'});
+  const {data}=await result.json();
+  if(!isTxn(data?.id))return send(res,502,{error:'Invalid checkout response'});
+  await dbRequest('checkout_bindings',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({transaction_id:data.id,user_id:user.id})});
+  return send(res,200,{transactionId:data.id,mode:'sandbox'});
+ }finally{locks.forEach(k=>checkoutLocks.delete(k));}
+}
+
 async function createCheckout(req,res,syncOnly=false){
  if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
  res.setHeader('Access-Control-Allow-Origin',origin);
@@ -120,16 +174,7 @@ async function createCheckout(req,res,syncOnly=false){
   if(!user.id||!user.email_confirmed_at)return send(res,403,{error:'Confirmed account required'});
   if(syncOnly==='portal')return await openBillingPortal(user,res);
   if(syncOnly)return send(res,200,await syncAccount(user.id));
-  const synced=await syncAccount(user.id);
-  if(synced.pro)return send(res,409,{error:'Account already has a test subscription'});
-  const existing=await dbRequest('subscriptions?select=paddle_subscription_id&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.sandbox&status=in.(active,trialing,past_due,paused)&limit=1');
-  if((await existing.json()).length)return send(res,409,{error:'Account already has a test subscription'});
-  const result=await fetch('https://sandbox-api.paddle.com/transactions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:JSON.stringify({items:[{price_id:price,quantity:1}],collection_mode:'automatic'}),signal:AbortSignal.timeout(15000)});
-  if(!result.ok){console.error('Paddle create transaction status',result.status);return send(res,502,{error:'Could not create sandbox checkout'});}
-  const {data}=await result.json();
-  if(!data?.id||!/^txn_[a-z0-9]+$/.test(data.id))return send(res,502,{error:'Invalid checkout response'});
-  await dbRequest('checkout_bindings',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({transaction_id:data.id,user_id:user.id})});
-  return send(res,200,{transactionId:data.id,mode:'sandbox'});
+  return await guardedCheckout(user,res);
  }catch(e){console.error('Checkout request failed',e.message);return send(res,503,{error:'Checkout temporarily unavailable'});}
 }
 
