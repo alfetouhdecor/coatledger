@@ -1,9 +1,15 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
-const secret = process.env.PADDLE_WEBHOOK_SECRET;
+// Release interlock: keep false until account/domain approval, entitlement cutover and live QA.
+const LIVE_RELEASE_APPROVED = false;
+const mode = LIVE_RELEASE_APPROVED && process.env.PADDLE_ENV==='live' && process.env.PADDLE_LIVE_ENABLED==='true' ? 'live' : 'sandbox';
+const live = mode==='live';
+const paddleBase = live?'https://api.paddle.com/':'https://sandbox-api.paddle.com/';
+const portalHost = live?'customer-portal.paddle.com':'sandbox-customer-portal.paddle.com';
+const secret = live?process.env.PADDLE_LIVE_WEBHOOK_SECRET:process.env.PADDLE_WEBHOOK_SECRET;
 const db = process.env.SUPABASE_URL;
 const key = process.env.SUPABASE_SECRET_KEY;
-const price = process.env.PADDLE_PRICE_ID;
+const price = live?process.env.PADDLE_LIVE_PRICE_ID:process.env.PADDLE_PRICE_ID;
 async function dbRequest(path, options={}) {
  const response = await fetch(db.replace(/\/$/,'')+'/rest/v1/'+path,{...options,headers:{apikey:key,'Content-Type':'application/json',...options.headers}});
  if(!response.ok) throw new Error('Database request failed: '+response.status);
@@ -11,17 +17,30 @@ async function dbRequest(path, options={}) {
 }
 const send = (res, status, data) => {res.writeHead(status, {'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
 
-const paddleKey=process.env.PADDLE_API_KEY;
+const paddleKey=live?process.env.PADDLE_LIVE_API_KEY:process.env.PADDLE_API_KEY;
 const publishable=process.env.SUPABASE_PUBLISHABLE_KEY;
 const origin='https://coatledger.onrender.com';
-const sandbox=()=>process.env.PADDLE_ENV==='sandbox';
-const checkoutConfigured=()=>!!(sandbox()&&paddleKey&&publishable&&db&&key&&price&&secret);
+const checkoutConfigured=()=>!!((live||process.env.PADDLE_ENV==='sandbox')&&paddleKey&&publishable&&db&&key&&price&&secret&&(!live||liveReadiness.priceVerified===true));
+const liveReadiness={credentialsPresent:false,priceVerified:false,check:'pending'};
+async function inspectLivePrice(){
+ const e=process.env;
+ liveReadiness.credentialsPresent=!!(e.PADDLE_LIVE_API_KEY&&/^live_[a-z0-9]+$/i.test(e.PADDLE_LIVE_CLIENT_TOKEN||'')&&/^pri_[a-z0-9]{26}$/.test(e.PADDLE_LIVE_PRICE_ID||'')&&e.PADDLE_LIVE_WEBHOOK_SECRET);
+ if(!liveReadiness.credentialsPresent){liveReadiness.check='missing_or_invalid_configuration';return;}
+ try{
+  const response=await fetch('https://api.paddle.com/prices/'+encodeURIComponent(e.PADDLE_LIVE_PRICE_ID),{headers:{Authorization:'Bearer '+e.PADDLE_LIVE_API_KEY},signal:AbortSignal.timeout(10000)});
+  if(!response.ok){liveReadiness.check='price_api_http_'+response.status;return;}
+  const {data:p}=await response.json();
+  liveReadiness.priceVerified=!!(p&&p.id===e.PADDLE_LIVE_PRICE_ID&&p.status==='active'&&p.unit_price?.amount==='1999'&&p.unit_price?.currency_code==='USD'&&p.billing_cycle?.interval==='month'&&p.billing_cycle?.frequency===1&&p.trial_period===null&&p.quantity?.minimum===1&&p.quantity?.maximum===1&&p.tax_mode==='internal');
+  liveReadiness.check=liveReadiness.priceVerified?'verified':'price_settings_mismatch';
+ }catch{liveReadiness.check='price_api_unreachable';}
+}
+inspectLivePrice().finally(()=>console.log(JSON.stringify({event:'live_billing_readiness',...liveReadiness,livePaymentsEnabled:live})));
 
 const isTxn=id=>typeof id==='string'&&/^txn_[a-z0-9]+$/.test(id);
 const isSub=id=>typeof id==='string'&&/^sub_[a-z0-9]+$/.test(id);
 async function rows(path){return (await dbRequest(path)).json();}
 async function paddleGet(path){
- const res=await fetch('https://sandbox-api.paddle.com/'+path,{headers:{Authorization:'Bearer '+paddleKey},signal:AbortSignal.timeout(10000)});
+ const res=await fetch(paddleBase+path,{headers:{Authorization:'Bearer '+paddleKey},signal:AbortSignal.timeout(10000)});
  if(!res.ok)throw Error('Paddle lookup status '+res.status);
  return (await res.json()).data;
 }
@@ -30,9 +49,9 @@ async function refreshSubscription(id,owner){
  if(!isSub(id)||!owner)return false;
  const sub=await paddleGet('subscriptions/'+id);
  if(sub.id!==id||!['active','trialing','past_due','paused','canceled'].includes(sub.status)||!Number.isFinite(Date.parse(sub.updated_at)))throw Error('Invalid subscription response');
- const record={paddle_subscription_id:id,user_id:owner,status:hasPrice(sub)?sub.status:'ineligible',price_id:price,environment:'sandbox',updated_at:sub.updated_at};
+ const record={paddle_subscription_id:id,user_id:owner,status:hasPrice(sub)?sub.status:'ineligible',price_id:price,environment:mode,updated_at:sub.updated_at};
  await dbRequest('subscriptions?on_conflict=paddle_subscription_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify(record)});
- await dbRequest('subscriptions?paddle_subscription_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.sandbox&updated_at=lt.'+encodeURIComponent(sub.updated_at),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:record.status,price_id:price,updated_at:sub.updated_at})});
+ await dbRequest('subscriptions?paddle_subscription_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.'+mode+'&updated_at=lt.'+encodeURIComponent(sub.updated_at),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:record.status,price_id:price,updated_at:sub.updated_at})});
  return true;
 }
 async function reconcileTransaction(id,owner){
@@ -42,21 +61,21 @@ async function reconcileTransaction(id,owner){
  return refreshSubscription(txn.subscription_id,owner);
 }
 async function syncAccount(owner){
- const bindings=await rows('checkout_bindings?select=transaction_id&user_id=eq.'+encodeURIComponent(owner)+'&order=created_at.desc&limit=20');
- const existing=await rows('subscriptions?select=paddle_subscription_id&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.sandbox&limit=50');
+ const bindings=await rows('checkout_bindings?select=transaction_id&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.'+mode+'&order=created_at.desc&limit=20');
+ const existing=await rows('subscriptions?select=paddle_subscription_id&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.'+mode+'&limit=50');
  for(const b of bindings)await reconcileTransaction(b.transaction_id,owner);
  for(const s of existing)await refreshSubscription(s.paddle_subscription_id,owner);
- const states=await rows('subscriptions?select=status&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.sandbox&price_id=eq.'+encodeURIComponent(price));
- return {mode:'sandbox',pro:states.some(s=>s.status==='active'||s.status==='trialing'),statuses:states.map(s=>s.status)};
+ const states=await rows('subscriptions?select=status&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.'+mode+'&price_id=eq.'+encodeURIComponent(price));
+ return {mode,pro:states.some(s=>s.status==='active'||s.status==='trialing'),statuses:states.map(s=>s.status)};
 }
 async function processSubscriptionEvent(event){
  const data=event.data||{};
  if(event.event_type==='transaction.completed'&&isTxn(data.id)){
-  const bindings=await rows('checkout_bindings?select=user_id&transaction_id=eq.'+encodeURIComponent(data.id));
+  const bindings=await rows('checkout_bindings?select=user_id&transaction_id=eq.'+encodeURIComponent(data.id)+'&environment=eq.'+mode);
   if(bindings.length)await reconcileTransaction(data.id,bindings[0].user_id);
   else if(data.origin==='subscription_recurring'&&isSub(data.subscription_id)){
    // Renewals create new transactions, not new checkout bindings.
-   const owned=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.subscription_id)+'&environment=eq.sandbox&price_id=eq.'+encodeURIComponent(price));
+   const owned=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.subscription_id)+'&environment=eq.'+mode+'&price_id=eq.'+encodeURIComponent(price));
    if(owned.length===1){
     const txn=await paddleGet('transactions/'+data.id);
     if(txn.id===data.id&&txn.origin==='subscription_recurring'&&txn.status==='completed'&&txn.subscription_id===data.subscription_id&&hasPrice(txn)){
@@ -65,10 +84,10 @@ async function processSubscriptionEvent(event){
    }
   }
  }else if(event.event_type.startsWith('subscription.')&&isSub(data.id)){
-  const existing=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.id)+'&environment=eq.sandbox');
+  const existing=await rows('subscriptions?select=user_id&paddle_subscription_id=eq.'+encodeURIComponent(data.id)+'&environment=eq.'+mode);
   if(existing.length)await refreshSubscription(data.id,existing[0].user_id);
   else if(isTxn(data.transaction_id)){
-   const bindings=await rows('checkout_bindings?select=user_id&transaction_id=eq.'+encodeURIComponent(data.transaction_id));
+   const bindings=await rows('checkout_bindings?select=user_id&transaction_id=eq.'+encodeURIComponent(data.transaction_id)+'&environment=eq.'+mode);
    if(bindings.length)await reconcileTransaction(data.transaction_id,bindings[0].user_id);
   }
  }
@@ -77,8 +96,8 @@ async function processSubscriptionEvent(event){
 async function openBillingPortal(user,res){
  const email=String(user.email||'').trim().toLowerCase();
  if(!email)return send(res,403,{error:'Confirmed billing email required'});
- const owned=await rows('subscriptions?select=paddle_subscription_id,status&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.sandbox&price_id=eq.'+encodeURIComponent(price)+'&order=updated_at.desc&limit=50');
- if(!owned.length)return send(res,404,{error:'No billing history yet. Complete a test checkout first.'});
+ const owned=await rows('subscriptions?select=paddle_subscription_id,status&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.'+mode+'&price_id=eq.'+encodeURIComponent(price)+'&order=updated_at.desc&limit=50');
+ if(!owned.length)return send(res,404,{error:'No billing history yet. Complete a checkout first.'});
  const ordered=owned.slice().sort((a,b)=>Number(['active','trialing','past_due','paused'].includes(b.status))-Number(['active','trialing','past_due','paused'].includes(a.status)));
  let selected=null;const checked=new Map();
  for(const row of ordered){
@@ -93,19 +112,19 @@ async function openBillingPortal(user,res){
   if(checked.get(sub.customer_id)){selected=sub.customer_id;break;}
  }
  if(!selected)return send(res,403,{error:'Your billing email does not match your verified CoatLedger email. Use the subscription management link in your Paddle receipt instead.'});
- const response=await fetch('https://sandbox-api.paddle.com/customers/'+selected+'/portal-sessions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(15000)});
+ const response=await fetch(paddleBase+'customers/'+selected+'/portal-sessions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(15000)});
  if(response.status===403||response.status===401)return send(res,503,{error:'Billing portal permission is not enabled yet. Please use your Paddle receipt or contact support.'});
  if(!response.ok)return send(res,502,{error:'Billing portal temporarily unavailable'});
  const {data}=await response.json();
  let url;try{url=new URL(data?.urls?.general?.overview);}catch{return send(res,502,{error:'Invalid billing portal response'});}
- if(data.customer_id!==selected||url.protocol!=='https:'||url.hostname!=='sandbox-customer-portal.paddle.com'||url.username||url.password||url.port||!url.searchParams.get('token'))return send(res,502,{error:'Invalid billing portal response'});
- return send(res,200,{url:url.href,mode:'sandbox'});
+ if(data.customer_id!==selected||url.protocol!=='https:'||url.hostname!==portalHost||url.username||url.password||url.port||!url.searchParams.get('token'))return send(res,502,{error:'Invalid billing portal response'});
+ return send(res,200,{url:url.href,mode});
 }
 
 const checkoutLocks=new Set();
 const blockingStatus=s=>['active','trialing','past_due','paused'].includes(s);
 async function listPaddle(path){
- const result=await fetch('https://sandbox-api.paddle.com/'+path,{headers:{Authorization:'Bearer '+paddleKey},signal:AbortSignal.timeout(10000)});
+ const result=await fetch(paddleBase+path,{headers:{Authorization:'Bearer '+paddleKey},signal:AbortSignal.timeout(10000)});
  if(!result.ok)throw Error('Paddle list status '+result.status);
  const page=await result.json();
  if(!Array.isArray(page.data)||page.meta?.pagination?.has_more!==false)throw Error('Unable to verify all billing records');
@@ -127,7 +146,7 @@ async function guardedCheckout(user,res){
    const subscriptions=await listPaddle('subscriptions?customer_id='+encodeURIComponent(customer.id)+'&status=active,trialing,past_due,paused&per_page=200');
    if(subscriptions.some(s=>blockingStatus(s.status)&&hasPrice(s)))return send(res,409,existingMessage);
   }
-  const bindings=await rows('checkout_bindings?select=transaction_id&user_id=eq.'+encodeURIComponent(user.id)+'&order=created_at.desc&limit=100');
+  const bindings=await rows('checkout_bindings?select=transaction_id&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.'+mode+'&order=created_at.desc&limit=100');
   if(bindings.length>=100)throw Error('Too many checkout records to verify');
   const pending=[];
   for(const b of bindings){
@@ -145,14 +164,14 @@ async function guardedCheckout(user,res){
    }
   }
   if(pending.length>1)return send(res,409,{error:'Multiple unfinished checkouts exist. Contact support before starting another.'});
-  if(pending.length===1)return send(res,200,{transactionId:pending[0],mode:'sandbox'});
+  if(pending.length===1)return send(res,200,{transactionId:pending[0],mode});
   const customer=customers.find(c=>c.status==='active');
-  const result=await fetch('https://sandbox-api.paddle.com/transactions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:JSON.stringify({items:[{price_id:price,quantity:1}],collection_mode:'automatic',...(customer?{customer_id:customer.id}:{})}),signal:AbortSignal.timeout(15000)});
-  if(!result.ok)return send(res,502,{error:'Could not create sandbox checkout'});
+  const result=await fetch(paddleBase+'transactions',{method:'POST',headers:{Authorization:'Bearer '+paddleKey,'Content-Type':'application/json'},body:JSON.stringify({items:[{price_id:price,quantity:1}],collection_mode:'automatic',...(customer?{customer_id:customer.id}:{})}),signal:AbortSignal.timeout(15000)});
+  if(!result.ok)return send(res,502,{error:'Could not create checkout'});
   const {data}=await result.json();
   if(!isTxn(data?.id))return send(res,502,{error:'Invalid checkout response'});
-  await dbRequest('checkout_bindings',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({transaction_id:data.id,user_id:user.id})});
-  return send(res,200,{transactionId:data.id,mode:'sandbox'});
+  await dbRequest('checkout_bindings',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({transaction_id:data.id,user_id:user.id,environment:mode})});
+  return send(res,200,{transactionId:data.id,mode});
  }finally{locks.forEach(k=>checkoutLocks.delete(k));}
 }
 
@@ -164,7 +183,7 @@ async function createCheckout(req,res,syncOnly=false){
  res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
  if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
  if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
- if(!checkoutConfigured())return send(res,503,{error:'Sandbox checkout not configured'});
+ if(!checkoutConfigured())return send(res,503,{error:'Checkout not configured'});
  const authorization=req.headers.authorization;
  if(typeof authorization!=='string'||!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization))return send(res,401,{error:'Sign in required'});
  try{
@@ -183,8 +202,15 @@ http.createServer(async (req,res)=>{
  if(path==='/api/checkout')return createCheckout(req,res);
  if(path==='/api/subscription/sync')return createCheckout(req,res,true);
  if(path==='/api/subscription/portal')return createCheckout(req,res,'portal');
- if(req.method==='GET' && (path==='/' || path==='/health')) return send(res,200,{service:'coatledger-api',mode:'sandbox',webhookConfigured:!!secret,checkoutConfigured:checkoutConfigured()});
- if(req.method!=='POST' || path!=='/api/paddle/webhook') return send(res,404,{error:'Not found'});
+ if(req.method==='GET' && (path==='/' || path==='/health')) return send(res,200,{service:'coatledger-api',mode,webhookConfigured:!!secret,checkoutConfigured:checkoutConfigured(),livePaymentsEnabled:live,liveReadiness:{...liveReadiness}});
+ if(req.method==='GET'&&path==='/api/billing/config'){
+  if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
+  res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+  return send(res,200,{mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
+ }
+ if(path==='/api/paddle/live-webhook'&&!live)return send(res,503,{error:'Live billing disabled'});
+ if(path==='/api/paddle/webhook'&&live)return send(res,503,{error:'Sandbox billing disabled'});
+ if(req.method!=='POST' || path!==(live?'/api/paddle/live-webhook':'/api/paddle/webhook')) return send(res,404,{error:'Not found'});
  if(!secret) return send(res,503,{error:'Webhook secret not configured'});
  try {
   const chunks=[];let size=0;
@@ -204,8 +230,8 @@ http.createServer(async (req,res)=>{
   if(!event.occurred_at || !Number.isFinite(Date.parse(event.occurred_at))) return send(res,400,{error:'Invalid event date'});
   try {
    if(checkoutConfigured())await processSubscriptionEvent(event);
-   await dbRequest('payment_events?on_conflict=event_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({event_id:event.event_id,event_type:event.event_type,occurred_at:event.occurred_at})});
+   await dbRequest('payment_events?on_conflict=event_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({event_id:event.event_id,event_type:event.event_type,occurred_at:event.occurred_at,environment:mode})});
   } catch(e) { console.error(e.message); return send(res,503,{error:'Event persistence failed'}); }
-  return send(res,200,{received:true,mode:'sandbox-persisted',subscriptionSync:checkoutConfigured()});
+  return send(res,200,{received:true,mode:mode+'-persisted',subscriptionSync:checkoutConfigured()});
  }catch(e){return send(res,400,{error:'Invalid request'});}
 }).listen(Number(process.env.PORT)||3000,'0.0.0.0');
