@@ -1,6 +1,14 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const secret = process.env.PADDLE_WEBHOOK_SECRET;
+const db = process.env.SUPABASE_URL;
+const key = process.env.SUPABASE_SECRET_KEY;
+const price = process.env.PADDLE_PRICE_ID;
+async function dbRequest(path, options={}) {
+ const response = await fetch(db.replace(/\/$/,'')+'/rest/v1/'+path,{...options,headers:{apikey:key,'Content-Type':'application/json',...options.headers}});
+ if(!response.ok) throw new Error('Database request failed: '+response.status);
+ return response;
+}
 const send = (res, status, data) => {res.writeHead(status, {'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
 http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
@@ -19,8 +27,13 @@ http.createServer(async (req,res)=>{
   if(!signatures.some(s=>/^[a-f0-9]{64}$/i.test(s)&&crypto.timingSafeEqual(expected,Buffer.from(s,'hex')))) return send(res,401,{error:'Invalid signature'});
   const event=JSON.parse(raw.toString('utf8'));
   if(typeof event.event_id!=='string'||typeof event.event_type!=='string') return send(res,400,{error:'Invalid event'});
-  // Sandbox diagnostics only. No entitlement changes or durable processing yet.
+  // Record verified notifications without granting unbound customer access.
   console.log(JSON.stringify({eventId:event.event_id,eventType:event.event_type}));
-  return send(res,200,{received:true,mode:'sandbox-diagnostics'});
+  if(!db || !key || !price) return send(res,503,{error:'Database configuration missing'});
+  if(!event.occurred_at || !Number.isFinite(Date.parse(event.occurred_at))) return send(res,400,{error:'Invalid event date'});
+  try {
+   await dbRequest('payment_events?on_conflict=event_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({event_id:event.event_id,event_type:event.event_type,occurred_at:event.occurred_at})});
+  } catch(e) { console.error(e.message); return send(res,503,{error:'Event persistence failed'}); }
+  return send(res,200,{received:true,mode:'sandbox-persisted',activation:false});
  }catch(e){return send(res,400,{error:'Invalid request'});}
 }).listen(Number(process.env.PORT)||3000,'0.0.0.0');
