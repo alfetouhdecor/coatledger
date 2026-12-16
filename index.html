@@ -18,6 +18,24 @@ body.signed-in .hero{display:none}body.signed-in #account{max-width:none;margin:
 #saved-list article{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-top:1px solid #e2e8e3;flex-wrap:wrap}#saved-list article p{margin:4px 0;font-size:14px}#saved-list article strong{font-size:16px}.estimate-actions{display:flex;gap:8px;flex-wrap:wrap}.delete-estimate{color:#a12727;background:#fff;border:1px solid #e6c6c6}#saved-estimates h2{margin:0}#demo hr{border:0;border-top:1px solid #dce3df;margin:24px 0}#demo output{color:#214e39}#save-estimate{margin-left:8px}#save-status:empty{display:none}
 @media(max-width:600px){header,main{padding:16px}section{padding:18px}header small{display:none}body.signed-in #account{padding:20px}#save-estimate{margin:8px 0}}
 @media print{#account,#saved-estimates,#pro,#save-status{display:none!important}body{background:white}section{box-shadow:none}}
+</style><style>
+body{background:#f5f7fa;color:#192536}
+header{border-color:#e2e7ee}header strong{color:#17263b}
+p,small{color:#687587}button{background:#2459d3;color:#fff;border-radius:8px}button:focus-visible,input:focus-visible{outline-color:#9cb8ff}
+section{border:1px solid #e0e6ee;border-radius:12px;box-shadow:0 2px 5px #18253b06}
+body.signed-in #account{background:#fff;color:#192536;border:1px solid #e0e6ee;padding:26px}
+body.signed-in #account-title{font-size:28px;letter-spacing:-1px}
+body.signed-in #account p,body.signed-in #user-dashboard h3,.workspace-stats small{color:#69778b}
+body.signed-in #user-dashboard h3{font-size:11px;letter-spacing:1.2px;font-weight:700}
+.workspace-stats{gap:14px}.workspace-stats div{background:#f7f9fc;border:1px solid #e3e9f1;padding:16px 18px}.workspace-stats strong{color:#192536}
+body.signed-in #user-dashboard button{background:#fff;border:1px solid #d8e1ed;color:#34445a}
+body.signed-in #new-estimate{background:#2459d3;color:white;border-color:#2459d3}
+body.signed-in #sign-out{background:#fff;color:#687587;border:1px solid #d8e1ed}
+#demo output{color:#192536;font-size:28px}#demo hr,#saved-list article{border-color:#e3e9f1}
+input{background:#fff;border-color:#dbe2eb;color:#192536}input::placeholder{color:#8793a2}
+#forgot-password{color:#2459d3!important}
+.delete-estimate{color:#ae3038;background:white;border:1px solid #eed6da}
+@media print{body{background:#fff}}
 </style><section id="account">
   <h2 id="account-title">Welcome to CoatLedger</h2>
   <div id="auth-fields">
