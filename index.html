@@ -233,12 +233,26 @@ $('upgrade').addEventListener('click',async()=>{
  finally{$('upgrade').disabled=false;}
 });
 
+let resetInFlight=false;
+let resetCooldownUntil=0;
+let resetTimer=null;
+function updateResetButton(){
+ const seconds=Math.max(0,Math.ceil((resetCooldownUntil-Date.now())/1000));
+ $('send-reset').disabled=resetInFlight||seconds>0;
+ $('send-reset').textContent=resetInFlight?'Sending…':seconds>0?'Resend in '+seconds+'s':'Send reset link';
+ if(!seconds&&resetTimer!==null){clearInterval(resetTimer);resetTimer=null;}
+}
+function startResetCooldown(seconds){
+ resetCooldownUntil=Math.max(resetCooldownUntil,Date.now()+seconds*1000);
+ if(resetTimer===null)resetTimer=setInterval(updateResetButton,250);
+ updateResetButton();
+}
 $('forgot-password').onclick=()=>{
  resetRequestOpen=true;resetRequestVersion++;
  $('reset-email').value=$('auth-email').value.trim();
  $('auth-password').value='';
  status.textContent='';
- render(null);$('reset-email').focus();
+ render(null);updateResetButton();$('reset-email').focus();
 };
 $('back-sign-in').onclick=()=>{
  resetRequestVersion++;resetRequestOpen=false;
@@ -247,16 +261,27 @@ $('back-sign-in').onclick=()=>{
 };
 $('reset-request').onsubmit=async(event)=>{
  event.preventDefault();
- if(!resetRequestOpen||!$('reset-email').reportValidity())return;
+ if(!resetRequestOpen||resetInFlight||Date.now()<resetCooldownUntil||!$('reset-email').reportValidity())return;
  const email=$('reset-email').value.trim();
  const version=++resetRequestVersion;
- $('send-reset').disabled=true;status.textContent='Sending reset link…';
+ resetInFlight=true;updateResetButton();status.textContent='Sending reset link…';
  try{
  const {error}=await supabase.auth.resetPasswordForEmail(email,{redirectTo:'https://coatledger.onrender.com/'});
- if(version!==resetRequestVersion||!resetRequestOpen)return;
- status.textContent=error?'Unable to send reset email. Please try again later.':'If an account exists for this email, a reset link will be sent. Check your inbox and spam.';
- }catch{if(version===resetRequestVersion&&resetRequestOpen)status.textContent='Could not send reset request. Try again.';}
- finally{$('send-reset').disabled=false;}
+ let message;
+ if(!error){
+ startResetCooldown(60);
+ message='If an account exists, a reset link has been requested. Check your inbox and spam folder before requesting another link.';
+ }else if(error.status===429||['over_email_send_rate_limit','over_request_rate_limit'].includes(error.code)){
+ const match=String(error.message||'').match(/(\d+)\s*seconds?/i);
+ const seconds=match?Math.min(3600,Math.max(1,Number(match[1]))):60;
+ startResetCooldown(seconds);
+ message=match?'A reset request was made recently. Check your inbox and spam folder. You can request another link when the countdown ends.':'Too many requests. Please check your inbox and try again later if needed.';
+ }else{
+ message='We could not request a reset link right now. Please try again later.';
+ }
+ if(version===resetRequestVersion&&resetRequestOpen)status.textContent=message;
+ }catch{if(version===resetRequestVersion&&resetRequestOpen)status.textContent='Could not connect. Check your internet connection and try again.';}
+ finally{resetInFlight=false;updateResetButton();}
 };
 $('update-password').onclick=async()=>{
  if(!recovering)return;
