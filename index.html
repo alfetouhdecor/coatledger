@@ -44,7 +44,7 @@ input{background:#fff;border-color:#dbe2eb;color:#192536}input::placeholder{colo
     <label for="auth-password">Password</label>
     <input id="auth-password" type="password" autocomplete="current-password" placeholder="Your password">
     <button id="sign-in">Sign in</button>
-    <button id="sign-up">Create account</button><p><button id="forgot-password" type="button" style="background:transparent;color:#214e39;padding:6px 0;text-decoration:underline">Forgot password?</button></p>
+    <button id="sign-up">Create account</button><p style="margin:12px 0 4px;font-size:13px">Creating an account? Choose a new password of at least 8 characters.</p><button id="resend-verification" type="button" style="background:transparent;color:#2459d3;padding:6px 0;text-decoration:underline">Resend verification email</button><p><button id="forgot-password" type="button" style="background:transparent;color:#214e39;padding:6px 0;text-decoration:underline">Forgot password?</button></p>
   </div>
   <form id="reset-request" hidden><p style="line-height:1.6">Enter the email address associated with your account. We'll send you a link to reset your password.</p><label for="reset-email">Email address</label><input id="reset-email" type="email" autocomplete="email" placeholder="you@company.com" required><button id="send-reset" type="submit" style="width:100%">Send reset link</button><p><a href="/reset-password.html" style="color:#2459d3">Already have a recovery code? Use it here.</a></p><p><button id="back-sign-in" type="button" style="background:transparent;color:#2459d3;padding:6px 0">← Back to sign in</button></p></form><div id="recovery-fields" hidden><label for="new-password">New password</label><input id="new-password" type="password" autocomplete="new-password" minlength="8"><label for="confirm-password">Confirm new password</label><input id="confirm-password" type="password" autocomplete="new-password" minlength="8"><button id="update-password">Set new password</button><button id="cancel-recovery">Cancel</button></div><div id="user-dashboard" hidden>
     <h3>ESTIMATING WORKSPACE</h3>
@@ -89,17 +89,59 @@ function render(session) {
   nav.textContent = session ? 'My account' : 'Sign in';
 }
 
+let authBusy=false, verificationCooldownUntil=0, verificationTimer=null;
+function updateAuthButtons(){
+ const remaining=Math.max(0,Math.ceil((verificationCooldownUntil-Date.now())/1000));
+ $('sign-in').disabled=authBusy;
+ $('sign-up').disabled=authBusy;
+ $('resend-verification').disabled=authBusy||remaining>0;
+ $('resend-verification').textContent=remaining?'Resend verification email ('+remaining+'s)':'Resend verification email';
+ if(!remaining&&verificationTimer!==null){clearInterval(verificationTimer);verificationTimer=null;}
+}
+function startVerificationCooldown(seconds=60){
+ verificationCooldownUntil=Date.now()+seconds*1000;
+ if(verificationTimer!==null)clearInterval(verificationTimer);
+ verificationTimer=setInterval(updateAuthButtons,1000);
+ updateAuthButtons();
+}
+function validAuthEmail(){
+ const field=$('auth-email');
+ field.value=field.value.trim();
+ if(!field.value||!field.checkValidity()){status.textContent='Enter a valid email address.';field.focus();return false;}
+ return true;
+}
+$('resend-verification').onclick=async()=>{
+ if(authBusy||Date.now()<verificationCooldownUntil||!validAuthEmail())return;
+ const email=$('auth-email').value;
+ authBusy=true;updateAuthButtons();
+ status.textContent='Requesting a verification email…';
+ try{
+  const {error}=await supabase.auth.resend({type:'signup',email,options:{emailRedirectTo:'https://coatledger.onrender.com/'}});
+  if(!error){
+   startVerificationCooldown();
+   status.textContent='If this email has an unverified account, a confirmation email has been requested. Check your inbox and spam. Already verified? Sign in or reset your password.';
+  }else if(error.status===429||['over_email_send_rate_limit','over_request_rate_limit'].includes(error.code)){
+   const match=String(error.message||'').match(/(\d+)\s*seconds?/i);
+   startVerificationCooldown(match?Math.min(3600,Math.max(60,Number(match[1]))):60);
+   status.textContent='Too many email requests. Please check your inbox and try again after the countdown.';
+  }else{
+   status.textContent='Could not request verification. Check your email address and try again, or contact coatledger@gmail.com for help.';
+  }
+ }catch{status.textContent='Connection failed. Check your connection and try again.';}
+ finally{authBusy=false;updateAuthButtons();}
+};
 async function authenticate(signup) {
+  if(authBusy||!validAuthEmail())return;
   const email = $('auth-email').value.trim();
   const password = $('auth-password').value;
 
-  if (!email || !password) {
-    status.textContent = 'Enter your email and password.';
+  if (!password || (signup && password.length<8)) {
+    status.textContent = signup?'Choose a new password of at least 8 characters.':'Enter your password, or use Forgot password.';
+    $('auth-password').focus();
     return;
   }
 
-  $('sign-in').disabled = true;
-  $('sign-up').disabled = true;
+  authBusy=true;updateAuthButtons();
   status.textContent = 'Please wait...';
 
   try {
@@ -113,7 +155,7 @@ async function authenticate(signup) {
       : await supabase.auth.signInWithPassword({email,password});
 
     if (result.error) {
-      status.textContent = result.error.message;
+      status.textContent = result.error.code==='email_not_confirmed'?'Verify your email before signing in. Use Resend verification email if needed.':result.error.message;
       return;
     }
 
@@ -121,12 +163,12 @@ async function authenticate(signup) {
     render(result.data.session);
     status.textContent = result.data.session
       ? 'Successfully signed in.'
-      : 'Check your email to confirm your account.';
+      : 'If you are registering a new account, check your email for a confirmation link. If it does not arrive, use Resend verification email. Already registered? Sign in or reset your password.';
+    if(signup&&!result.data.session)startVerificationCooldown();
   } catch {
     status.textContent = 'Connection failed. Please try again.';
   } finally {
-    $('sign-in').disabled = false;
-    $('sign-up').disabled = false;
+    authBusy=false;updateAuthButtons();
   }
 }
 
