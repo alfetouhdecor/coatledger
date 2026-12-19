@@ -39,6 +39,7 @@ input{background:#fff;border-color:#dbe2eb;color:#192536}input::placeholder{colo
 </style><section id="account">
   <h2 id="account-title">Welcome to CoatLedger</h2>
   <div id="auth-fields">
+    <div id="google-auth-option" hidden><button id="google-sign-in" type="button" style="display:flex;align-items:center;justify-content:center;gap:10px;width:100%;background:#fff;color:#192536;border:1px solid #cbd5e1;padding:12px"><span aria-hidden="true" style="color:#4285f4;font-size:20px;font-weight:700">G</span> Continue with Google</button><p style="font-size:13px;text-align:center;margin:12px 0 18px;color:#64748b">or use your email and password</p></div>
     <label for="auth-email">Email address</label>
     <input id="auth-email" type="email" autocomplete="email" placeholder="you@company.com">
     <label for="auth-password">Password</label>
@@ -58,10 +59,9 @@ input{background:#fff;border-color:#dbe2eb;color:#192536}input::placeholder{colo
 <script type="module">
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
 
-const supabase = createClient(
-  'https://lqgtjgqzunmrqgnllwey.supabase.co',
-  'sb_publishable_BRUjrVAnr-tCEpnu8_qZ7g_C9En8lo4'
-);
+const SUPABASE_URL = 'https://lqgtjgqzunmrqgnllwey.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_BRUjrVAnr-tCEpnu8_qZ7g_C9En8lo4';
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
 const $ = id => document.getElementById(id);
 const status = $('auth-status');
@@ -90,8 +90,33 @@ function render(session) {
 }
 
 let authBusy=false, verificationCooldownUntil=0, verificationTimer=null;
+let googleProviderReady=false;
+async function discoverGoogleProvider(){
+ try{
+  const response=await fetch(SUPABASE_URL+'/auth/v1/settings',{headers:{apikey:SUPABASE_PUBLISHABLE_KEY},cache:'no-store',signal:AbortSignal.timeout(10000)});
+  if(!response.ok)return;
+  const settings=await response.json();
+  googleProviderReady=settings.external?.google===true;
+  $('google-auth-option').hidden=!googleProviderReady;
+ }catch{/* Email sign-in stays available if settings cannot be retrieved. */}
+}
+$('google-sign-in').onclick=async()=>{
+ if(authBusy||!googleProviderReady)return;
+ authBusy=true;updateAuthButtons();
+ status.textContent='Opening secure Google sign-in…';
+ try{
+  const {data,error}=await supabase.auth.signInWithOAuth({provider:'google',options:{redirectTo:'https://coatledger.onrender.com/',queryParams:{prompt:'select_account'},skipBrowserRedirect:true}});
+  if(error||!data?.url)throw new Error('OAuth unavailable');
+  const target=new URL(data.url);
+  if(target.origin!==SUPABASE_URL||target.pathname!=='/auth/v1/authorize')throw new Error('Unexpected sign-in URL');
+  location.assign(target.href);
+ }catch{status.textContent='Google sign-in could not start. Please try again or use email and password.';}
+ finally{authBusy=false;updateAuthButtons();}
+};
+void discoverGoogleProvider();
 function updateAuthButtons(){
  const remaining=Math.max(0,Math.ceil((verificationCooldownUntil-Date.now())/1000));
+ $('google-sign-in').disabled=authBusy;
  $('sign-in').disabled=authBusy;
  $('sign-up').disabled=authBusy;
  $('resend-verification').disabled=authBusy||remaining>0;
