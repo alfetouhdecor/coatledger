@@ -465,8 +465,7 @@ if(new URLSearchParams(location.search).get('ziina-test')==='1'){
  }catch(e){info.textContent=e.message;}finally{verify.disabled=false;}};
  const refund=document.createElement('button');refund.type='button';refund.textContent='Test refund (no money)';verify.after(refund);
  refund.onclick=async()=>{refund.disabled=true;info.textContent='Checking simulated refund…';try{
-  const token=sessionStorage.getItem('coatledgerZiinaTestReceipt');if(!token)throw Error('Verify the completed test payment in this browser first.');
-  const result=await testRequest('test-refund',{token});
+  const result=await testRequest('test-refund',{});
   info.textContent=result.accessRevoked?'Test refund completed. Test access revoked. No real money moved.':'Test refund status: '+result.refundStatus;
  }catch(e){info.textContent=e.message;}finally{refund.disabled=false;}};
  if(new URLSearchParams(location.search).get('result')==='success')verify.click();
