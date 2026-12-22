@@ -201,7 +201,7 @@ async function createCheckout(req,res,syncOnly=false){
 // Ziina test checkout is separate from production entitlements and Paddle.
 const ziinaTestKey=process.env.ZIINA_API_KEY;
 const ziinaTestEmail=String(process.env.ZIINA_TEST_EMAIL||'').trim().toLowerCase();
-const ziinaTestReady=()=>!!(ziinaTestKey&&ziinaTestEmail&&process.env.ZIINA_TEST_MODE==='true'&&db&&publishable);
+const ziinaTestReady=()=>!!(ziinaTestKey&&ziinaTestEmail&&process.env.ZIINA_TEST_MODE==='true'&&db&&key&&publishable);
 const ziinaTestLimit=new Map();
 function ziinaTestSignature(payload){
  return crypto.createHmac('sha256',ziinaTestKey).update('coatledger-ziina-test-v1:'+payload).digest('base64url');
@@ -238,7 +238,15 @@ async function ziinaTest(req,res,verify){
    if(!response.ok)return send(res,502,{error:'Ziina status lookup failed (HTTP '+response.status+')'});
    const p=await response.json();
    if(p.id!==binding.id||p.amount!==1999||p.currency_code!=='USD')return send(res,502,{error:'Unexpected payment details'});
-   return send(res,200,{test:true,status:p.status,verified:p.status==='completed',amount:1999,currency:'USD',proGranted:false});
+   let testAccessUntil=null;
+   if(p.status==='completed'){
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(binding.id))return send(res,502,{error:'Invalid Ziina payment identifier'});
+    await dbRequest('ziina_access_ledger?on_conflict=payment_intent_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({payment_intent_id:binding.id,user_id:user.id,environment:'test',amount:1999,currency:'USD'})});
+    const grants=await rows('ziina_access_ledger?select=expires_at,revoked_at&payment_intent_id=eq.'+encodeURIComponent(binding.id)+'&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.test');
+    if(grants.length!==1)return send(res,409,{error:'Test receipt already bound elsewhere'});
+    if(!grants[0].revoked_at)testAccessUntil=grants[0].expires_at;
+   }
+   return send(res,200,{test:true,status:p.status,verified:p.status==='completed',amount:1999,currency:'USD',proGranted:false,testAccessUntil});
   }
   const now=Date.now();const last=ziinaTestLimit.get(user.id)||0;
   if(now-last<10000)return send(res,429,{error:'Wait a moment before creating another test'});
