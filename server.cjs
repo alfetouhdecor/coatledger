@@ -197,8 +197,67 @@ async function createCheckout(req,res,syncOnly=false){
  }catch(e){console.error('Checkout request failed',e.message);return send(res,503,{error:'Checkout temporarily unavailable'});}
 }
 
+
+// Ziina test checkout is separate from production entitlements and Paddle.
+const ziinaTestKey=process.env.ZIINA_API_KEY;
+const ziinaTestEmail=String(process.env.ZIINA_TEST_EMAIL||'').trim().toLowerCase();
+const ziinaTestReady=()=>!!(ziinaTestKey&&ziinaTestEmail&&process.env.ZIINA_TEST_MODE==='true'&&db&&publishable);
+const ziinaTestLimit=new Map();
+function ziinaTestSignature(payload){
+ return crypto.createHmac('sha256',ziinaTestKey).update('coatledger-ziina-test-v1:'+payload).digest('base64url');
+}
+function ziinaRedirect(value){
+ const u=new URL(value);
+ if(u.protocol!=='https:'||u.username||u.password||u.port||!(u.hostname==='ziina.com'||u.hostname.endsWith('.ziina.com')))throw Error('Invalid Ziina checkout URL');
+ return u.href;
+}
+async function ziinaTest(req,res,verify){
+ if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
+ res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+ res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+ if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+ if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
+ if(!ziinaTestReady())return send(res,503,{error:'Ziina test mode or test email is not configured'});
+ const authorization=req.headers.authorization;
+ if(typeof authorization!=='string'||!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization))return send(res,401,{error:'Sign in required'});
+ try{
+  const auth=await fetch(db.replace(/\/$/,'')+'/auth/v1/user',{headers:{apikey:publishable,Authorization:authorization},signal:AbortSignal.timeout(10000)});
+  if(!auth.ok)return send(res,401,{error:'Sign in again'});
+  const user=await auth.json();
+  if(!user.id||!user.email_confirmed_at||String(user.email||'').trim().toLowerCase()!==ziinaTestEmail)return send(res,403,{error:'Use the configured confirmed test account'});
+  const headers={Authorization:'Bearer '+ziinaTestKey,'Content-Type':'application/json'};
+  if(verify){
+   let raw='';for await(const chunk of req){raw+=chunk.toString();if(raw.length>4096)return send(res,413,{error:'Request too large'});}
+   let token;try{token=JSON.parse(raw).token;}catch{return send(res,400,{error:'Invalid request'});}
+   if(typeof token!=='string'||! /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token))return send(res,400,{error:'Invalid test receipt'});
+   const [payload,signature]=token.split('.');
+   if(!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(ziinaTestSignature(payload))))return send(res,403,{error:'Invalid test receipt'});
+   const binding=JSON.parse(Buffer.from(payload,'base64url').toString());
+   if(binding.owner!==user.id||binding.exp<Date.now()||typeof binding.id!=='string'||binding.id.length>200)return send(res,403,{error:'Test receipt expired or not owned'});
+   const response=await fetch('https://api-v2.ziina.com/api/payment_intent/'+encodeURIComponent(binding.id),{headers,signal:AbortSignal.timeout(15000)});
+   if(!response.ok)return send(res,502,{error:'Ziina status lookup failed (HTTP '+response.status+')'});
+   const p=await response.json();
+   if(p.id!==binding.id||p.amount!==1999||p.currency_code!=='USD')return send(res,502,{error:'Unexpected payment details'});
+   return send(res,200,{test:true,status:p.status,verified:p.status==='completed',amount:1999,currency:'USD',proGranted:false});
+  }
+  const now=Date.now();const last=ziinaTestLimit.get(user.id)||0;
+  if(now-last<10000)return send(res,429,{error:'Wait a moment before creating another test'});
+  ziinaTestLimit.set(user.id,now);
+  const back=origin+'/?ziina-test=1';
+  const response=await fetch('https://api-v2.ziina.com/api/payment_intent',{method:'POST',headers,body:JSON.stringify({amount:1999,currency_code:'USD',message:'CoatLedger Pro - TEST ONLY',success_url:back+'&result=success',cancel_url:back+'&result=cancel',failure_url:back+'&result=failed',test:true,allow_tips:false,expiry:String(now+30*60*1000)}),signal:AbortSignal.timeout(15000)});
+  if(!response.ok)return send(res,502,{error:'Ziina test checkout failed (HTTP '+response.status+')'});
+  const p=await response.json();
+  if(typeof p.id!=='string'||!p.id||p.id.length>200||p.amount!==1999||p.currency_code!=='USD')return send(res,502,{error:'Unexpected payment details'});
+  const url=ziinaRedirect(p.redirect_url);
+  const payload=Buffer.from(JSON.stringify({owner:user.id,id:p.id,exp:now+2*60*60*1000})).toString('base64url');
+  return send(res,200,{url,token:payload+'.'+ziinaTestSignature(payload),test:true});
+ }catch{return send(res,503,{error:'Ziina test service temporarily unavailable'});}
+}
+
 http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
+ if(path==='/api/ziina/test-checkout')return ziinaTest(req,res,false);
+ if(path==='/api/ziina/test-verify')return ziinaTest(req,res,true);
  if(path==='/api/checkout')return createCheckout(req,res);
  if(path==='/api/subscription/sync')return createCheckout(req,res,true);
  if(path==='/api/subscription/portal')return createCheckout(req,res,'portal');
