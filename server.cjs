@@ -380,8 +380,9 @@ const dodoId=(id,prefix)=>typeof id==='string'&&id.startsWith(prefix)&&/^[A-Za-z
 const dodoSign=payload=>crypto.createHmac('sha256',dodoKey).update('coatledger-dodo-test-v1:'+payload).digest('base64url');
 const dodoEmailOf=value=>String(value||'').trim().toLowerCase();
 const dodoLimits=new Map();
-async function dodoApi(path,options={}){
+async function dodoApi(path,options={},allowMissing=false){
  const response=await fetch('https://test.dodopayments.com'+path,{...options,headers:{Authorization:'Bearer '+dodoKey,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
+ if(allowMissing&&response.status===404)return null;
  if(!response.ok){console.warn(JSON.stringify({event:'dodo_test_api_error',status:response.status}));throw Error('Dodo test API HTTP '+response.status);}
  return response.json();
 }
@@ -402,6 +403,20 @@ async function dodoBind(id,owner){
  if(matches.length!==1||matches[0].user_id!==owner)throw Error('Checkout ownership conflict');
  return matches[0];
 }
+
+async function dodoLatestPaidPeriod(initial,subscription){
+ const list=await dodoApi('/payments?subscription_id='+encodeURIComponent(subscription.subscription_id)+'&status=succeeded&sort_by=created_at&sort_order=desc&page_size=1');
+ if(!Array.isArray(list.items)||list.items.length!==1||!dodoId(list.items[0].payment_id,'pay_'))throw Error('Missing latest subscription payment');
+ const latest=list.items[0].payment_id===initial.payment_id?initial:await dodoApi('/payments/'+encodeURIComponent(list.items[0].payment_id));
+ if(latest.payment_id!==list.items[0].payment_id||latest.subscription_id!==subscription.subscription_id||latest.status!=='succeeded'||latest.currency!=='USD'||latest.total_amount!==1999||latest.customer?.customer_id!==initial.customer?.customer_id||dodoEmailOf(latest.customer?.email)!==dodoEmail||!Number.isFinite(Date.parse(latest.created_at))||!Number.isFinite(Date.parse(initial.created_at))||Date.parse(latest.created_at)<Date.parse(initial.created_at))throw Error('Unexpected latest subscription payment');
+ if(![null,'partial','full'].includes(latest.refund_status))throw Error('Unrecognized refund status');
+ return latest;
+}
+function dodoEntitlementStatus(subscriptionStatus,refundStatus){
+ if(subscriptionStatus!=='active')return subscriptionStatus;
+ return refundStatus==='full'?'refunded':'active';
+}
+
 async function dodoReconcile(binding){
  const observed=new Date().toISOString();
  const id=binding.checkout_id;
@@ -416,7 +431,9 @@ async function dodoReconcile(binding){
  if(s.subscription_id!==p.subscription_id||s.product_id!==dodoProduct||s.customer?.customer_id!==p.customer?.customer_id||!dodoId(s.customer?.customer_id,'cus_')||s.quantity!==1||s.currency!=='USD'||s.payment_frequency_count!==1||s.payment_frequency_interval!=='Month'||s.tax_inclusive!==true||s.trial_period_days!==0)throw Error('Unexpected subscription details');
  const until=Number.isFinite(Date.parse(s.next_billing_date))?new Date(s.next_billing_date).toISOString():null;
  // Never grant test access for unrecognized, expired, failed or cancelled states.
- const status=typeof s.status==='string'&&/^[a-z_]{1,40}$/.test(s.status)?s.status:'unknown';
+ const rawStatus=typeof s.status==='string'&&/^[a-z_]{1,40}$/.test(s.status)?s.status:'unknown';
+ const latest=await dodoLatestPaidPeriod(p,s);
+ const status=dodoEntitlementStatus(rawStatus,latest.refund_status);
  await dbRequest('dodo_test_checkouts?checkout_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(binding.user_id)+'&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({payment_id:p.payment_id,subscription_id:s.subscription_id,status,next_billing_at:until,cancel_at_period_end:s.cancel_at_next_billing_date===true,observed_at:observed})});
  const saved=await rows('dodo_test_checkouts?select=*&checkout_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(binding.user_id));
  if(saved.length!==1||saved[0].payment_id!==p.payment_id||saved[0].subscription_id!==s.subscription_id)throw Error('Test subscription persistence failed');
@@ -432,6 +449,13 @@ async function dodoAccountStatus(owner){
 async function dodoApplyTestEvent(event){
  const data=event.data||{};
  let matches=[];
+ if(event.type==='refund.succeeded'&&dodoId(data.payment_id,'pay_')){
+  matches=await rows('dodo_test_checkouts?select=*&payment_id=eq.'+encodeURIComponent(data.payment_id));
+  if(!matches.length){
+   const refunded=await dodoApi('/payments/'+encodeURIComponent(data.payment_id),{},true);
+   if(refunded&&refunded.payment_id===data.payment_id&&dodoId(refunded.subscription_id,'sub_'))matches=await rows('dodo_test_checkouts?select=*&subscription_id=eq.'+encodeURIComponent(refunded.subscription_id));
+  }
+ }
  // Only previously authenticated, server-created checkout bindings may be updated.
  if(event.type==='payment.succeeded'&&dodoId(data.checkout_session_id,'cks_')){
   matches=await rows('dodo_test_checkouts?select=*&checkout_id=eq.'+encodeURIComponent(data.checkout_session_id));
