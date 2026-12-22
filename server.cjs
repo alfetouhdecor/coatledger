@@ -238,6 +238,22 @@ async function ziinaTest(req,res,verify){
    if(!response.ok)return send(res,502,{error:'Ziina status lookup failed (HTTP '+response.status+')'});
    const p=await response.json();
    if(p.id!==binding.id||p.amount!==1999||p.currency_code!=='USD')return send(res,502,{error:'Unexpected payment details'});
+   if(verify==='refund'){
+    if(p.status!=='completed'||!ziinaUuid(binding.id))return send(res,409,{error:'A verified completed test payment is required'});
+    const filter='payment_intent_id=eq.'+encodeURIComponent(binding.id)+'&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.test';
+    const grants=await rows('ziina_access_ledger?select=payment_intent_id&'+filter);
+    if(grants.length!==1)return send(res,403,{error:'Verify this test payment first'});
+    const h=crypto.createHash('sha256').update('coatledger-test-refund:'+binding.id).digest('hex');
+    const refundId=h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-8'+h.slice(17,20)+'-'+h.slice(20,32);
+    const refundBase='https://api-v2.ziina.com/api/refund';
+    let response=await fetch(refundBase+'/'+refundId,{headers,signal:AbortSignal.timeout(15000)});
+    if(response.status===404)response=await fetch(refundBase,{method:'POST',headers,body:JSON.stringify({id:refundId,payment_intent_id:binding.id,amount:1999,currency_code:'USD',test:true}),signal:AbortSignal.timeout(15000)});
+    if(!response.ok)return send(res,502,{error:'Ziina test refund failed (HTTP '+response.status+')'});
+    const refund=await response.json();
+    if(refund.id!==refundId||refund.payment_intent_id!==binding.id||refund.amount!==1999||refund.currency_code!=='USD'||!['pending','completed','failed'].includes(refund.status))throw Error('Unexpected refund details');
+    if(refund.status==='completed')await dbRequest('ziina_access_ledger?'+filter+'&revoked_at=is.null',{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({revoked_at:new Date().toISOString()})});
+    return send(res,200,{test:true,refundStatus:refund.status,accessRevoked:refund.status==='completed'});
+   }
    let testAccessUntil=null;
    if(p.status==='completed'){
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(binding.id))return send(res,502,{error:'Invalid Ziina payment identifier'});
@@ -337,6 +353,7 @@ http.createServer(async (req,res)=>{
  if(path==='/api/ziina/sync')return ziinaLiveRequest(req,res,'sync');
  if(path==='/api/ziina/test-checkout')return ziinaTest(req,res,false);
  if(path==='/api/ziina/test-verify')return ziinaTest(req,res,true);
+ if(path==='/api/ziina/test-refund')return ziinaTest(req,res,'refund');
  if(path==='/api/checkout')return createCheckout(req,res);
  if(path==='/api/subscription/sync')return createCheckout(req,res,true);
  if(path==='/api/subscription/portal')return createCheckout(req,res,'portal');
