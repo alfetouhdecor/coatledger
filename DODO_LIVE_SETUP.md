@@ -1,14 +1,27 @@
-# Dodo production staging — not approved for live launch
+# CoatLedger Dodo prelaunch checklist — December 23, 2026
 
-The backend routes /api/dodo/checkout, /api/dodo/sync, /api/dodo/portal and /api/dodo/live-webhook are implemented behind a hard-coded false release interlock plus DODO_LIVE_ENABLED=true. No changes to Paddle, Ziina or the existing Dodo sandbox. Never reuse sandbox keys, product IDs, webhook secrets or checkout rows. No live credentials are required for this draft.
+## Status
+- Production API key and recurring $19.99 USD tax-inclusive catalog verified through read-only startup probe.
+- Live webhook signing secret verified with seven signed example deliveries. These were deliberately rejected with HTTP 503 without processing because billing was locked.
+- Production schema applied; 34 database security checks passed with rollback of fixtures.
+- 48 mocked regression checks passed for billing gates, amount and entitlement validation, recovery, and webhook behavior. These are not live integration tests.
+- Render frontend and API deployments verified at revision 6a494cc0f2f57671fe52d2d0429a6dcb4dd2cf54. Later legal-page edits saved; verify latest deploy before release.
+- Legal pages now describe planned Dodo monthly subscriptions while retaining legacy provider terms.
+- Website approval pending at last user confirmation. No real Dodo payments have been tested.
 
-Before release:
-1. Dodo must approve the individual account and website. Create the live $19.99 USD tax-inclusive monthly product, without trial, discounts, PPP, add-ons or regional overrides. Generate a least-privilege live key (checkout sessions write; payments, subscriptions, products read) and separate webhook signing secret. Enter these directly into Render as DODO_LIVE_API_KEY, DODO_LIVE_PRODUCT_ID, DODO_LIVE_WEBHOOK_KEY; leave DODO_LIVE_ENABLED=false.
-2. Review DODO_LIVE_SCHEMA.sql against current schema. Apply only after review and verify RLS as anon, authenticated owner, authenticated non-owner, and service role. Test access after cancellation, expiry, full refund, partial refund and separate valid provider grant.
-3. Frontend billing config, checkout redirect, status refresh and the email-verification customer portal are staged. The portal uses /me to derive the live business and a static Dodo login URL, not a customer-controlled ID or magic link. Test these browser flows before release. Provide a customer recovery path for abandoned checkout reservations, account email changes and provider refunds. Do not clear an ambiguous order without confirming no charge/subscription exists.
-4. Review event races (including unknown/unbound events), authoritative paid period/renewal matching, recovery, dispute events, stale entitlement reconciliation, cross-provider duplicate purchase checks, and verify currency/settlement rules with actual provider renewals. Draft currently requires exact $19.99 gross USD settlement for converted payments; this may reject valid FX renewals and must be checked. No manual access grants from checkout query parameters.
-5. Add durable automated integration tests for production routes, provider mocks, signature errors, order binding, concurrent checkouts and database authorization. The 12 isolated mock assertions and syntax check run during staging are not an end-to-end test.
-6. Only after approval and review, enable the release interlock for a controlled QA rollout. Verify actual live payment, save/edit estimates, account ownership, renewal, cancellation and refund before public launch. Never use a real card for sandbox tests.
+## Non-negotiable prelaunch locks
+Keep DODO_RELEASE_APPROVED=false and DODO_LIVE_ENABLED=false; disable the live webhook until controlled QA begins. Never expose or reuse secrets. Keep sandbox and production data separate. Check the Dodo dashboard for website approval before changes that allow actual charges.
 
-## Locked deployment security review
-The startup read-only probe calls only GET /me and GET /products/{id}; it logs boolean readiness and a fixed diagnostic label, never keys or customer records. It does not verify the signing secret against Dodo, only its format and separation from sandbox. Production checkout, sync, portal and webhook remain blocked by DODO_RELEASE_APPROVED=false even if the environment flag is true. The paid entitlement is capped at the earlier of the provider's verified service-period end and next billing date; missing or mismatched service-period evidence and a dispute on the latest charge require manual review. Full refunds remove access. Run node DODO_LIVE_SECURITY_TEST.cjs for 25 mock regressions. These are not live end-to-end tests. Do not turn on the live webhook yet: subscribe dispute events and verify actual signatures before launch. Schema is still a staged SQL file, not applied. FX settlement, historical disputes, abandoned checkout recovery, cross-provider status display and stale reconciliation must be verified before the release gate is opened. Website approval is still required.
+## After approval, before opening checkout
+1. Verify the public website and all three legal pages in an anonymous desktop and mobile browser; confirm pricing, support mailbox, login and estimate calculator. Verify current provider terms. Confirm dashboard domain and product approval.
+2. Add dispute webhook events and confirm all relevant payment, subscription and refund events are selected. Resolve or discard the prelaunch example retries without treating them as purchases.
+3. Prepare a restricted, authenticated test-account-only checkout gate on the backend before removing the release lock. Verify Paddle/Ziina provider switches cannot open unintended payment routes. Verify cross-provider access display, account email changes and existing subscription behavior; do not release duplicate-checkout reservations if payment state is uncertain.
+4. Enable Dodo live webhook and production integration only for controlled QA, verify signature validation again, and verify the payment provider response format, including currency, service periods, renewal and refund data.
+5. With the authorized tester's consent, perform one real $19.99 purchase and check actual checkout redirect, subscription record, owner-bound Pro access, estimate save/edit, no cross-account access, duplicate checkout prevention, billing portal, cancellation and refund. Confirm cancellation timing and access expiry. Use a controlled renewal test or keep renewal as a monitored unresolved risk; do not represent untested live renewal as proven.
+6. Review result before public activation; rollback on discrepancy by blocking new checkout while preserving legitimate paid entitlements and reconciliation. Do not enable public checkout until approved by owner and required checks are satisfied.
+
+## Remaining security and recovery caveats
+Ambiguous or failed checkouts require manual review. Never release reservations just because a request timed out. Historical disputes are held for review. Validate FX and actual provider reconciliation with live responses. Leaked-password protection was reported disabled; review plan availability. Existing SQL migrations must not be reapplied blindly.
+
+## Public prelaunch outreach
+Invite painting contractors to try the free calculator and browser PDF printing or request a demo. Do not promise paid access or ask for payment before live checkout is approved.
