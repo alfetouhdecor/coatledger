@@ -370,8 +370,100 @@ async function ziinaLiveRequest(req,res,action){
  }catch(e){console.error('Ziina live request failed:',e.message);return send(res,503,{error:'Billing temporarily unavailable. Do not pay twice; contact support if a payment was made.'});}
 }
 
+
+// Dodo sandbox only. Never writes Paddle/Ziina tables or grants production Pro.
+const dodoKey=process.env.DODO_PAYMENTS_API_KEY||'';
+const dodoProduct=process.env.DODO_PAYMENTS_PRODUCT_ID||'';
+const dodoEmail=String(process.env.DODO_TEST_EMAIL||'').trim().toLowerCase();
+const dodoReady=()=>process.env.DODO_PAYMENTS_ENVIRONMENT==='test_mode'&&dodoKey.startsWith('dodo_test_')&&/^pdt_[A-Za-z0-9]+$/.test(dodoProduct)&&!!dodoEmail&&!!db&&!!publishable;
+const dodoId=(id,prefix)=>typeof id==='string'&&id.startsWith(prefix)&&/^[A-Za-z0-9_]{5,150}$/.test(id);
+const dodoSign=payload=>crypto.createHmac('sha256',dodoKey).update('coatledger-dodo-test-v1:'+payload).digest('base64url');
+const dodoEmailOf=value=>String(value||'').trim().toLowerCase();
+const dodoLimits=new Map();
+async function dodoApi(path,options={}){
+ const response=await fetch('https://test.dodopayments.com'+path,{...options,headers:{Authorization:'Bearer '+dodoKey,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
+ if(!response.ok){console.warn(JSON.stringify({event:'dodo_test_api_error',status:response.status}));throw Error('Dodo test API HTTP '+response.status);}
+ return response.json();
+}
+async function dodoBody(req,max=8192){
+ const chunks=[];let size=0;
+ for await(const chunk of req){size+=chunk.length;if(size>max)throw Error('Payload too large');chunks.push(chunk);}
+ return Buffer.concat(chunks);
+}
+function dodoCheckoutURL(value){
+ const u=new URL(value);
+ if(u.origin!=='https://test.checkout.dodopayments.com'||u.username||u.password||u.port||!u.pathname.startsWith('/session/'))throw Error('Unexpected test checkout URL');
+ return u.href;
+}
+async function dodoTest(req,res,verify){
+ if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
+ res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+ res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+ if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+ if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
+ if(!dodoReady())return send(res,503,{error:'Dodo test account is not configured'});
+ const authorization=req.headers.authorization;
+ if(typeof authorization!=='string'||!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization))return send(res,401,{error:'Sign in required'});
+ try{
+  const auth=await fetch(db.replace(/\/$/,'')+'/auth/v1/user',{headers:{apikey:publishable,Authorization:authorization},signal:AbortSignal.timeout(10000)});
+  if(!auth.ok)return send(res,401,{error:'Sign in again'});
+  const user=await auth.json();
+  if(!ziinaUuid(user.id)||!user.email_confirmed_at||dodoEmailOf(user.email)!==dodoEmail)return send(res,403,{error:'Use the configured confirmed test account'});
+  if(verify){
+   let token;try{token=JSON.parse((await dodoBody(req)).toString()).token;}catch{return send(res,400,{error:'Invalid test receipt'});}
+   if(typeof token!=='string'||!/^[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{43}$/.test(token))return send(res,400,{error:'Invalid test receipt'});
+   const [payload,signature]=token.split('.');
+   if(!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(dodoSign(payload))))return send(res,403,{error:'Invalid test receipt'});
+   const b=JSON.parse(Buffer.from(payload,'base64url').toString());
+   if(b.owner!==user.id||!Number.isFinite(b.exp)||b.exp<Date.now()||!dodoId(b.id,'cks_'))return send(res,403,{error:'Test receipt expired or not owned'});
+   const session=await dodoApi('/checkouts/'+encodeURIComponent(b.id));
+   if(session.id!==b.id)throw Error('Unexpected session');
+   if(session.payment_status!=='succeeded')return send(res,200,{test:true,paymentStatus:session.payment_status||'pending',testPro:false,proGranted:false});
+   if(!dodoId(session.payment_id,'pay_')||dodoEmailOf(session.customer_email)!==dodoEmail)throw Error('Unexpected payment ownership');
+   const p=await dodoApi('/payments/'+encodeURIComponent(session.payment_id));
+   if(p.payment_id!==session.payment_id||p.checkout_session_id!==b.id||p.status!=='succeeded'||p.currency!=='USD'||p.total_amount!==1999||!dodoId(p.subscription_id,'sub_')||dodoEmailOf(p.customer?.email)!==dodoEmail)throw Error('Unexpected payment details');
+   const s=await dodoApi('/subscriptions/'+encodeURIComponent(p.subscription_id));
+   if(s.subscription_id!==p.subscription_id||s.product_id!==dodoProduct||s.customer?.customer_id!==p.customer?.customer_id||!dodoId(s.customer?.customer_id,'cus_')||s.quantity!==1||s.currency!=='USD'||s.payment_frequency_count!==1||s.payment_frequency_interval!=='Month'||s.tax_inclusive!==true||s.trial_period_days!==0)throw Error('Unexpected subscription details');
+   const testPro=s.status==='active'&&Date.parse(s.next_billing_date)>Date.now();
+   return send(res,200,{test:true,paymentStatus:p.status,subscriptionStatus:s.status,testPro,proGranted:false,nextBillingDate:s.next_billing_date,cancelAtPeriodEnd:s.cancel_at_next_billing_date===true});
+  }
+  const now=Date.now();if(now-(dodoLimits.get(user.id)||0)<15000)return send(res,429,{error:'Wait before creating another test checkout'});
+  dodoLimits.set(user.id,now);
+  const session=await dodoApi('/checkouts',{method:'POST',body:JSON.stringify({product_cart:[{product_id:dodoProduct,quantity:1}],customer:{email:dodoEmail,name:'CoatLedger Test'},return_url:origin+'/?dodo-test=1',metadata:{coatledger_test:'true'}})});
+  if(!dodoId(session.session_id,'cks_'))throw Error('Unexpected checkout session');
+  const url=dodoCheckoutURL(session.checkout_url);
+  const payload=Buffer.from(JSON.stringify({owner:user.id,id:session.session_id,exp:now+30*86400000})).toString('base64url');
+  return send(res,200,{test:true,url,token:payload+'.'+dodoSign(payload)});
+ }catch(e){console.warn('Dodo test request failed');return send(res,503,{error:'Dodo test service temporarily unavailable; check backend logs and test settings'});}
+}
+// Signature validation follows Standard Webhooks. Diagnostic only, no access mutations.
+function dodoVerifyWebhook(raw,headers,secretValue,now=Date.now()){
+ const id=headers['webhook-id'],ts=headers['webhook-timestamp'],sig=headers['webhook-signature'];
+ if(typeof id!=='string'||!id||typeof ts!=='string'||!/^\d{1,12}$/.test(ts)||Math.abs(now/1000-Number(ts))>300||typeof sig!=='string'||!secretValue.startsWith('whsec_'))return false;
+ const encoded=secretValue.slice(6);if(!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))return false;
+ const key=Buffer.from(encoded,'base64');if(key.length<16)return false;
+ const mac=crypto.createHmac('sha256',key).update(id+'.'+ts+'.').update(raw).digest();
+ return sig.split(' ').some(part=>{const [v,b64]=part.split(',');if(v!=='v1'||!b64||! /^[A-Za-z0-9+/]+={0,2}$/.test(b64))return false;const actual=Buffer.from(b64,'base64');return actual.length===mac.length&&crypto.timingSafeEqual(actual,mac);});
+}
+async function dodoTestWebhook(req,res){
+ if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
+ const webhookKey=process.env.DODO_PAYMENTS_WEBHOOK_KEY||'';
+ if(!dodoReady()||!webhookKey)return send(res,503,{error:'Test webhook not configured'});
+ try{
+  const raw=await dodoBody(req,1048576);
+  if(!dodoVerifyWebhook(raw,req.headers,webhookKey))return send(res,401,{error:'Invalid webhook signature'});
+  const e=JSON.parse(raw.toString('utf8'));
+  if(typeof e.type!=='string'||! /^[a-z_.]{1,80}$/.test(e.type))return send(res,400,{error:'Invalid event'});
+  console.log(JSON.stringify({event:'dodo_test_webhook_verified',type:e.type}));
+  return send(res,200,{received:true,test:true,proGranted:false});
+ }catch{return send(res,400,{error:'Invalid webhook request'});}
+}
+
 http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
+ if(path==='/api/dodo/test-checkout')return dodoTest(req,res,false);
+ if(path==='/api/dodo/test-verify')return dodoTest(req,res,true);
+ if(path==='/api/dodo/test-webhook')return dodoTestWebhook(req,res);
  if(path==='/api/ziina/checkout')return ziinaLiveRequest(req,res,'checkout');
  if(path==='/api/ziina/sync')return ziinaLiveRequest(req,res,'sync');
  if(path==='/api/ziina/test-checkout')return ziinaTest(req,res,false);
