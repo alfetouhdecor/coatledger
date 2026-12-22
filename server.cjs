@@ -255,8 +255,23 @@ async function ziinaTest(req,res,verify){
     const refundId=h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-8'+h.slice(17,20)+'-'+h.slice(20,32);
     const refundBase='https://api-v2.ziina.com/api/refund';
     let response=await fetch(refundBase+'/'+refundId,{headers,signal:AbortSignal.timeout(15000)});
-    if(response.status===404)response=await fetch(refundBase,{method:'POST',headers,body:JSON.stringify({id:refundId,payment_intent_id:binding.id,amount:1999,currency_code:'USD',test:true}),signal:AbortSignal.timeout(15000)});
-    if(!response.ok)return send(res,502,{error:'Ziina test refund failed (HTTP '+response.status+')'});
+    let stage='lookup';
+    // Ziina may respond with 400 rather than 404 for a refund ID not yet created.
+    // Reuse the same client-generated UUID on every request; never issue a real refund here.
+    if([400,404].includes(response.status)){
+     stage='create';
+     response=await fetch(refundBase,{method:'POST',headers,body:JSON.stringify({id:refundId,payment_intent_id:binding.id,amount:1999,currency_code:'USD',test:true}),signal:AbortSignal.timeout(15000)});
+     if(response.status===409){stage='retry lookup';response=await fetch(refundBase+'/'+refundId,{headers,signal:AbortSignal.timeout(15000)});}
+    }
+    if(!response.ok){
+     let body={};try{body=await response.json();}catch{}
+     const rawCode=body?.error?.code||body?.code;
+     const code=typeof rawCode==='string'&&/^[A-Za-z0-9_.-]{1,80}$/.test(rawCode)?rawCode:'unknown';
+     const rawMessage=body?.error?.message||body?.message;
+     const detail=typeof rawMessage==='string'?rawMessage.replace(/[^a-zA-Z0-9 .,:;_()-]/g,' ').replace(/[a-zA-Z0-9_-]{24,}/g,'[redacted]').slice(0,180):'';
+     console.log(JSON.stringify({event:'ziina_test_refund_error',stage,status:response.status,code}));
+     return send(res,502,{error:'Ziina test refund '+stage+' failed (HTTP '+response.status+', '+code+')'+(detail?' — '+detail:'')});
+    }
     const refund=await response.json();
     if(refund.id!==refundId||refund.payment_intent_id!==binding.id||refund.amount!==1999||refund.currency_code!=='USD'||!['pending','completed','failed'].includes(refund.status))throw Error('Unexpected refund details');
     if(refund.status==='completed')await dbRequest('ziina_access_ledger?'+filter+'&revoked_at=is.null',{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({revoked_at:new Date().toISOString()})});
