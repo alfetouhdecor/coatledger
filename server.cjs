@@ -262,8 +262,79 @@ async function ziinaTest(req,res,verify){
  }catch{return send(res,503,{error:'Ziina test service temporarily unavailable'});}
 }
 
+
+// Keep production locked until merchant authorization, refunds and live QA are verified.
+const ZIINA_RELEASE_APPROVED=false;
+const ziinaLiveReady=()=>!!(ZIINA_RELEASE_APPROVED&&process.env.ZIINA_LIVE_ENABLED==='true'&&process.env.ZIINA_TEST_MODE==='false'&&ziinaTestKey&&db&&key&&publishable&&!live);
+const ziinaUuid=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+async function ziinaApi(path,options={}){
+ const response=await fetch('https://api-v2.ziina.com/api/payment_intent'+path,{...options,headers:{Authorization:'Bearer '+ziinaTestKey,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
+ if(!response.ok)throw Error('Ziina API HTTP '+response.status);
+ return response.json();
+}
+async function ziinaLiveGrant(owner){
+ const g=await rows('ziina_access_ledger?select=expires_at&user_id=eq.'+encodeURIComponent(owner)+'&environment=eq.live&revoked_at=is.null&expires_at=gt.'+encodeURIComponent(new Date().toISOString())+'&order=expires_at.desc&limit=1');
+ return g[0]?.expires_at||null;
+}
+async function ziinaUpdateOrder(order,state,extra={}){
+ await dbRequest('ziina_checkout_orders?id=eq.'+order.id+'&user_id=eq.'+order.user_id+'&state=in.(creating,open)',{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({state,...extra})});
+}
+async function ziinaReconcile(order){
+ if(order.state==='creating'||!ziinaUuid(order.payment_intent_id))return {blocked:true};
+ const p=await ziinaApi('/'+order.payment_intent_id);
+ if(p.id!==order.payment_intent_id||p.amount!==1999||p.currency_code!=='USD')throw Error('Unexpected payment details');
+ if(p.status==='completed'){
+  await dbRequest('ziina_access_ledger?on_conflict=payment_intent_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({payment_intent_id:p.id,user_id:order.user_id,environment:'live',amount:1999,currency:'USD'})});
+  const g=await rows('ziina_access_ledger?select=payment_intent_id&payment_intent_id=eq.'+p.id+'&user_id=eq.'+order.user_id+'&environment=eq.live');
+  if(g.length!==1)throw Error('Payment binding conflict');
+  await ziinaUpdateOrder(order,'completed');
+  return {completed:true};
+ }
+ if(['failed','canceled'].includes(p.status)){await ziinaUpdateOrder(order,p.status);return {closed:true};}
+ if(p.status==='requires_payment_instrument'||p.status==='requires_user_action')return {url:ziinaRedirect(p.redirect_url)};
+ return {blocked:true};
+}
+async function ziinaLiveRequest(req,res,action){
+ if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
+ res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+ res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+ if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+ if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
+ if(!ziinaLiveReady())return send(res,503,{error:'Live Ziina billing not enabled'});
+ const authorization=req.headers.authorization;
+ if(typeof authorization!=='string'||!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization))return send(res,401,{error:'Sign in required'});
+ try{
+  const auth=await fetch(db.replace(/\/$/,'')+'/auth/v1/user',{headers:{apikey:publishable,Authorization:authorization},signal:AbortSignal.timeout(10000)});
+  if(!auth.ok)return send(res,401,{error:'Sign in again'});
+  const user=await auth.json();
+  if(!ziinaUuid(user.id)||!user.email_confirmed_at)return send(res,403,{error:'Confirmed account required'});
+  const owner=user.id;
+  const pending=await rows('ziina_checkout_orders?select=*&user_id=eq.'+owner+'&state=in.(creating,open)&limit=2');
+  if(pending.length>1)throw Error('Conflicting checkout orders');
+  const existing=pending.length?await ziinaReconcile(pending[0]):{};
+  const until=await ziinaLiveGrant(owner);
+  if(action==='sync')return send(res,200,{provider:'ziina',mode:'live',pro:!!until,expiresAt:until,pending:!!(existing.url||existing.blocked)});
+  const paddleEntitlements=await rows('subscriptions?select=status&user_id=eq.'+owner+'&environment=eq.live&status=in.(active,trialing,past_due,paused)&limit=1');
+  if(until||paddleEntitlements.length)return send(res,409,{error:'You already have paid access or an existing subscription. Do not pay again.'});
+  if(existing.url)return send(res,200,{provider:'ziina',mode:'live',url:existing.url});
+  if(existing.blocked)return send(res,409,{error:'An earlier payment is still being checked. Contact support before paying again.'});
+  const order={id:crypto.randomUUID(),user_id:owner,state:'creating'};
+  // Unique pending-order index prevents concurrent duplicate creation, including across restarts.
+  try{await dbRequest('ziina_checkout_orders',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify(order)});}
+  catch{return send(res,409,{error:'Another checkout is being prepared. Refresh payment status.'});}
+  const back=origin+'/?ziina-payment=1';
+  // A failed/ambiguous upstream call leaves a reservation for review, not an untracked second charge.
+  const p=await ziinaApi('',{method:'POST',body:JSON.stringify({amount:1999,currency_code:'USD',message:'CoatLedger Pro - 30 days',success_url:back+'&result=success',cancel_url:back+'&result=cancel',failure_url:back+'&result=failed',test:false,allow_tips:false,expiry:String(Date.now()+30*60*1000)})});
+  if(!ziinaUuid(p.id)||p.amount!==1999||p.currency_code!=='USD')throw Error('Unexpected checkout details');
+  await ziinaUpdateOrder(order,'open',{payment_intent_id:p.id});
+  return send(res,200,{provider:'ziina',mode:'live',url:ziinaRedirect(p.redirect_url)});
+ }catch(e){console.error('Ziina live request failed:',e.message);return send(res,503,{error:'Billing temporarily unavailable. Do not pay twice; contact support if a payment was made.'});}
+}
+
 http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
+ if(path==='/api/ziina/checkout')return ziinaLiveRequest(req,res,'checkout');
+ if(path==='/api/ziina/sync')return ziinaLiveRequest(req,res,'sync');
  if(path==='/api/ziina/test-checkout')return ziinaTest(req,res,false);
  if(path==='/api/ziina/test-verify')return ziinaTest(req,res,true);
  if(path==='/api/checkout')return createCheckout(req,res);
@@ -273,7 +344,8 @@ http.createServer(async (req,res)=>{
  if(req.method==='GET'&&path==='/api/billing/config'){
   if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
   res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
-  return send(res,200,{mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
+  if(ziinaLiveReady())return send(res,200,{provider:'ziina',mode:'live',checkoutEnabled:true,clientToken:null});
+  return send(res,200,{provider:'paddle',mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
  }
  if(path==='/api/paddle/live-webhook'&&!live)return send(res,503,{error:'Live billing disabled'});
  if(path==='/api/paddle/webhook'&&live)return send(res,503,{error:'Sandbox billing disabled'});
