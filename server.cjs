@@ -663,7 +663,7 @@ async function dodoLiveReconcile(b){
  const latest=list.items[0].payment_id===p.payment_id?p:await dodoLiveApi('/payments/'+encodeURIComponent(list.items[0].payment_id));
  if(latest.payment_id!==list.items[0].payment_id||latest.status!=='succeeded'||latest.subscription_id!==s.subscription_id||latest.customer?.customer_id!==p.customer.customer_id||dodoEmailOf(latest.customer?.email)!==b.billing_email||!dodoLivePaid(latest,s)||!Number.isFinite(Date.parse(latest.created_at))||!Number.isFinite(Date.parse(p.created_at))||Date.parse(latest.created_at)<Date.parse(p.created_at)||![null,'partial','full'].includes(latest.refund_status))throw Error('Invalid latest payment');
  const until=dodoLivePaidUntil(latest,s);
- const status=b.status==='dispute_review'||(Array.isArray(p.disputes)&&p.disputes.length)?'dispute_review':dodoLiveStatus(s,latest,until);
+ const status=b.status==='dispute_review'||(Array.isArray(p.disputes)&&p.disputes.length)||(Array.isArray(latest.disputes)&&latest.disputes.length)?'dispute_review':dodoLiveStatus(s,latest,until);
  await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&status=neq.dispute_review&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({payment_id:p.payment_id,subscription_id:s.subscription_id,customer_id:p.customer.customer_id,status,next_billing_at:until,cancel_at_period_end:s.cancel_at_next_billing_date===true,observed_at:observed})});
  const saved=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&user_id=eq.'+b.user_id);
  if(saved.length!==1||saved[0].subscription_id!==s.subscription_id||saved[0].payment_id!==p.payment_id)throw Error('Entitlement persistence conflict');
@@ -761,7 +761,9 @@ async function dodoLiveWebhook(req,res){
     const p=await dodoLiveApi('/payments/'+encodeURIComponent(d.payment_id));
     if(p.payment_id!==d.payment_id||p.subscription_id!==b.subscription_id||!Array.isArray(p.disputes)||!p.disputes.length)throw Error('Unconfirmed dispute');
     const observed=new Date().toISOString();
-    await dbRequest('dodo_live_orders?id=eq.'+b.id+'&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'dispute_review',observed_at:observed})});
+    await dbRequest('dodo_live_orders?id=eq.'+b.id+'&subscription_id=eq.'+encodeURIComponent(p.subscription_id),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'dispute_review',observed_at:observed})});
+    const saved=await rows('dodo_live_orders?select=status&id=eq.'+b.id);
+    if(saved.length!==1||saved[0].status!=='dispute_review')throw Error('Dispute lock not persisted');
    }else await dodoLiveReconcile(b);
    return send(res,200,{received:true,reconciled:true});
   }
