@@ -630,6 +630,13 @@ async function dodoLiveRequest(req,res,action){
   if(!auth.ok)return send(res,401,{error:'Sign in again'});
   const user=await auth.json(),email=dodoEmailOf(user.email);
   if(!ziinaUuid(user.id)||!user.email_confirmed_at||!email)return send(res,403,{error:'Confirmed account required'});
+  if(action==='portal'){
+   // Static portal requires the customer's purchase-email verification at Dodo.
+   // No customer ID or bearer portal token is accepted from the browser.
+   const info=await dodoLiveApi('/me');
+   if(info.live_mode!==true||!dodoId(info.business_id,'bus_'))throw Error('Invalid live business');
+   return send(res,200,{provider:'dodo',mode:'live',url:'https://customer.dodopayments.com/login/'+encodeURIComponent(info.business_id)});
+  }
   const owned=await rows('dodo_live_orders?select=*&user_id=eq.'+user.id+'&order=created_at.desc&limit=51');
   if(owned.length>50)throw Error('Billing review required');
   const states=[];
@@ -682,6 +689,7 @@ http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
  if(path==='/api/dodo/checkout')return dodoLiveRequest(req,res,'checkout');
  if(path==='/api/dodo/sync')return dodoLiveRequest(req,res,'sync');
+ if(path==='/api/dodo/portal')return dodoLiveRequest(req,res,'portal');
  if(path==='/api/dodo/live-webhook')return dodoLiveWebhook(req,res);
  if(path==='/api/dodo/test-checkout')return dodoTest(req,res,false);
  if(path==='/api/dodo/test-verify')return dodoTest(req,res,true);
@@ -699,6 +707,7 @@ http.createServer(async (req,res)=>{
  if(req.method==='GET'&&path==='/api/billing/config'){
   if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
   res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
+  if(dodoLiveReady())return send(res,200,{provider:'dodo',mode:'live',checkoutEnabled:true,clientToken:null});
   if(ziinaLiveReady())return send(res,200,{provider:'ziina',mode:'live',checkoutEnabled:true,clientToken:null});
   return send(res,200,{provider:'paddle',mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
  }
