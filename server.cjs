@@ -606,10 +606,11 @@ function dodoLiveURL(value){
  if(u.origin!=='https://checkout.dodopayments.com'||u.username||u.password||u.port||!u.pathname.startsWith('/session/'))throw Error('Invalid live checkout URL');
  return u.href;
 }
-// Conservative policy: validate the gross USD settlement for converted charges.
-// Actual foreign-currency renewals must be tested before enabling production.
+// Dodo settlement is the balance credit, not gross checkout price. Validate
+// the fixed hosted catalog, bound subscription and provider's charged amount.
+// Foreign-currency renewals still require controlled live verification.
 function dodoLivePaid(p,s){
- return dodoPaidAmount(p,s)&&(p.currency==='USD'||(p.settlement_currency==='USD'&&p.settlement_amount===1999))&&dodoNoDiscount(s)&&dodoEmptyList(s.addons)&&dodoEmptyList(s.meters)&&s.on_demand!==true;
+ return dodoPaidAmount(p,s)&&p.is_update_payment_method!==true&&p.is_multi_subscription!==true&&dodoNoDiscount(s)&&dodoEmptyList(s.addons)&&dodoEmptyList(s.meters)&&s.on_demand!==true;
 }
 const dodoLivePro=(r,now=Date.now())=>r?.status==='active'&&!!r.payment_id&&!!r.subscription_id&&Date.parse(r.next_billing_at)>now;
 function dodoLivePaidUntil(payment,subscription){
@@ -697,7 +698,7 @@ async function dodoLiveRequest(req,res,action){
 }
 async function dodoLiveWebhook(req,res){
  if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
- if(!dodoLiveReady())return send(res,503,{error:'Dodo live billing disabled'});
+ if(!dodoLiveReadiness.signingSecretFormatValid)return send(res,503,{error:'Production signing secret not configured'});
  let event;
  try{
   const raw=await dodoBody(req,1048576);
@@ -705,6 +706,12 @@ async function dodoLiveWebhook(req,res){
   event=JSON.parse(raw.toString('utf8'));
   if(typeof event.type!=='string'||!/^[a-z_.]{1,80}$/.test(event.type))return send(res,400,{error:'Invalid event'});
  }catch{return send(res,400,{error:'Invalid webhook request'});}
+ // Verify the actual Dodo signing secret even during prelaunch tests.
+ // Never acknowledge delivery as processed or write to the database while locked.
+ if(!dodoLiveReady()){
+  console.log(JSON.stringify({event:'dodo_live_signature_verified',type:event.type,processed:false}));
+  return send(res,503,{error:'Dodo live billing disabled',signatureVerified:true,processed:false});
+ }
  try{
   const d=event.data||{};let matches=[];
   if(event.type==='payment.succeeded'&&dodoId(d.checkout_session_id,'cks_'))matches=await rows('dodo_live_orders?select=*&checkout_id=eq.'+encodeURIComponent(d.checkout_session_id));
