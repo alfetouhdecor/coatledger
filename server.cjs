@@ -227,13 +227,21 @@ async function ziinaTest(req,res,verify){
   if(!user.id||!user.email_confirmed_at||String(user.email||'').trim().toLowerCase()!==ziinaTestEmail)return send(res,403,{error:'Use the configured confirmed test account'});
   const headers={Authorization:'Bearer '+ziinaTestKey,'Content-Type':'application/json'};
   if(verify){
+   let binding;
+   if(verify==='refund'){
+    // Only previously server-verified TEST records owned by the authenticated test account.
+    const verified=await rows('ziina_access_ledger?select=payment_intent_id&user_id=eq.'+encodeURIComponent(user.id)+'&environment=eq.test&order=verified_at.desc&limit=1');
+    if(verified.length!==1||!ziinaUuid(verified[0].payment_intent_id))return send(res,409,{error:'No completed verified test payment found'});
+    binding={id:verified[0].payment_intent_id,owner:user.id};
+   }else{
    let raw='';for await(const chunk of req){raw+=chunk.toString();if(raw.length>4096)return send(res,413,{error:'Request too large'});}
    let token;try{token=JSON.parse(raw).token;}catch{return send(res,400,{error:'Invalid request'});}
    if(typeof token!=='string'||! /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token))return send(res,400,{error:'Invalid test receipt'});
    const [payload,signature]=token.split('.');
    if(!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(ziinaTestSignature(payload))))return send(res,403,{error:'Invalid test receipt'});
-   const binding=JSON.parse(Buffer.from(payload,'base64url').toString());
+   binding=JSON.parse(Buffer.from(payload,'base64url').toString());
    if(binding.owner!==user.id||binding.exp<Date.now()||typeof binding.id!=='string'||binding.id.length>200)return send(res,403,{error:'Test receipt expired or not owned'});
+   }
    const response=await fetch('https://api-v2.ziina.com/api/payment_intent/'+encodeURIComponent(binding.id),{headers,signal:AbortSignal.timeout(15000)});
    if(!response.ok)return send(res,502,{error:'Ziina status lookup failed (HTTP '+response.status+')'});
    const p=await response.json();
