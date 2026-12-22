@@ -375,7 +375,7 @@ async function ziinaLiveRequest(req,res,action){
 const dodoKey=process.env.DODO_PAYMENTS_API_KEY||'';
 const dodoProduct=process.env.DODO_PAYMENTS_PRODUCT_ID||'';
 const dodoEmail=String(process.env.DODO_TEST_EMAIL||'').trim().toLowerCase();
-const dodoReady=()=>process.env.DODO_PAYMENTS_ENVIRONMENT==='test_mode'&&dodoKey.startsWith('dodo_test_')&&/^pdt_[A-Za-z0-9]+$/.test(dodoProduct)&&!!dodoEmail&&!!db&&!!publishable;
+const dodoReady=()=>process.env.DODO_PAYMENTS_ENVIRONMENT==='test_mode'&&dodoKey.startsWith('dodo_test_')&&/^pdt_[A-Za-z0-9]+$/.test(dodoProduct)&&!!dodoEmail&&!!db&&!!publishable&&!!key;
 const dodoId=(id,prefix)=>typeof id==='string'&&id.startsWith(prefix)&&/^[A-Za-z0-9_]{5,150}$/.test(id);
 const dodoSign=payload=>crypto.createHmac('sha256',dodoKey).update('coatledger-dodo-test-v1:'+payload).digest('base64url');
 const dodoEmailOf=value=>String(value||'').trim().toLowerCase();
@@ -395,6 +395,57 @@ function dodoCheckoutURL(value){
  if(u.origin!=='https://test.checkout.dodopayments.com'||u.username||u.password||u.port||!u.pathname.startsWith('/session/'))throw Error('Unexpected test checkout URL');
  return u.href;
 }
+
+async function dodoBind(id,owner){
+ await dbRequest('dodo_test_checkouts?on_conflict=checkout_id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({checkout_id:id,user_id:owner})});
+ const matches=await rows('dodo_test_checkouts?select=*&checkout_id=eq.'+encodeURIComponent(id));
+ if(matches.length!==1||matches[0].user_id!==owner)throw Error('Checkout ownership conflict');
+ return matches[0];
+}
+async function dodoReconcile(binding){
+ const observed=new Date().toISOString();
+ const id=binding.checkout_id;
+ const session=await dodoApi('/checkouts/'+encodeURIComponent(id));
+ if(session.id!==id)throw Error('Unexpected session');
+ if(session.payment_status!=='succeeded')return {test:true,paymentStatus:session.payment_status||'pending',testPro:false,proGranted:false};
+ if(!dodoId(session.payment_id,'pay_')||dodoEmailOf(session.customer_email)!==dodoEmail)throw Error('Unexpected payment ownership');
+ const p=await dodoApi('/payments/'+encodeURIComponent(session.payment_id));
+ if(p.payment_id!==session.payment_id||p.checkout_session_id!==id||p.status!=='succeeded'||p.currency!=='USD'||p.total_amount!==1999||!dodoId(p.subscription_id,'sub_')||dodoEmailOf(p.customer?.email)!==dodoEmail)throw Error('Unexpected payment details');
+ if((binding.payment_id&&binding.payment_id!==p.payment_id)||(binding.subscription_id&&binding.subscription_id!==p.subscription_id))throw Error('Billing binding conflict');
+ const s=await dodoApi('/subscriptions/'+encodeURIComponent(p.subscription_id));
+ if(s.subscription_id!==p.subscription_id||s.product_id!==dodoProduct||s.customer?.customer_id!==p.customer?.customer_id||!dodoId(s.customer?.customer_id,'cus_')||s.quantity!==1||s.currency!=='USD'||s.payment_frequency_count!==1||s.payment_frequency_interval!=='Month'||s.tax_inclusive!==true||s.trial_period_days!==0)throw Error('Unexpected subscription details');
+ const until=Number.isFinite(Date.parse(s.next_billing_date))?new Date(s.next_billing_date).toISOString():null;
+ // Never grant test access for unrecognized, expired, failed or cancelled states.
+ const status=typeof s.status==='string'&&/^[a-z_]{1,40}$/.test(s.status)?s.status:'unknown';
+ await dbRequest('dodo_test_checkouts?checkout_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(binding.user_id)+'&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({payment_id:p.payment_id,subscription_id:s.subscription_id,status,next_billing_at:until,cancel_at_period_end:s.cancel_at_next_billing_date===true,observed_at:observed})});
+ const saved=await rows('dodo_test_checkouts?select=*&checkout_id=eq.'+encodeURIComponent(id)+'&user_id=eq.'+encodeURIComponent(binding.user_id));
+ if(saved.length!==1||saved[0].payment_id!==p.payment_id||saved[0].subscription_id!==s.subscription_id)throw Error('Test subscription persistence failed');
+ const row=saved[0];
+ return {test:true,paymentStatus:p.status,subscriptionStatus:row.status,testPro:row.status==='active'&&Date.parse(row.next_billing_at)>Date.now(),proGranted:false,nextBillingDate:row.next_billing_at,cancelAtPeriodEnd:row.cancel_at_period_end};
+}
+async function dodoAccountStatus(owner){
+ const owned=await rows('dodo_test_checkouts?select=*&user_id=eq.'+encodeURIComponent(owner)+'&order=created_at.desc&limit=50');
+ const active=owned.find(r=>r.status==='active'&&Date.parse(r.next_billing_at)>Date.now());
+ const row=active||owned[0];
+ return {test:true,paymentStatus:row?.payment_id?'succeeded':'pending',subscriptionStatus:row?.status||'not yet active',testPro:!!active,proGranted:false,nextBillingDate:row?.next_billing_at||null,cancelAtPeriodEnd:row?.cancel_at_period_end===true,persisted:!!row};
+}
+async function dodoApplyTestEvent(event){
+ const data=event.data||{};
+ let matches=[];
+ // Only previously authenticated, server-created checkout bindings may be updated.
+ if(event.type==='payment.succeeded'&&dodoId(data.checkout_session_id,'cks_')){
+  matches=await rows('dodo_test_checkouts?select=*&checkout_id=eq.'+encodeURIComponent(data.checkout_session_id));
+ }
+ if(!matches.length&&(event.type.startsWith('subscription.')||event.type==='payment.succeeded')&&dodoId(data.subscription_id,'sub_')){
+  matches=await rows('dodo_test_checkouts?select=*&subscription_id=eq.'+encodeURIComponent(data.subscription_id));
+ }
+ if(!matches.length)return false;
+ if(matches.length!==1)throw Error('Conflicting sandbox binding');
+ const result=await dodoReconcile(matches[0]);
+ console.log(JSON.stringify({event:'dodo_test_entitlement_reconciled',type:event.type,testPro:result.testPro,subscriptionStatus:result.subscriptionStatus||'pending'}));
+ return true;
+}
+
 async function dodoTest(req,res,verify){
  if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
  res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
@@ -409,6 +460,7 @@ async function dodoTest(req,res,verify){
   if(!auth.ok)return send(res,401,{error:'Sign in again'});
   const user=await auth.json();
   if(!ziinaUuid(user.id)||!user.email_confirmed_at||dodoEmailOf(user.email)!==dodoEmail)return send(res,403,{error:'Use the configured confirmed test account'});
+  if(verify==='status')return send(res,200,await dodoAccountStatus(user.id));
   if(verify){
    let token;try{token=JSON.parse((await dodoBody(req)).toString()).token;}catch{return send(res,400,{error:'Invalid test receipt'});}
    if(typeof token!=='string'||!/^[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{43}$/.test(token))return send(res,400,{error:'Invalid test receipt'});
@@ -416,27 +468,20 @@ async function dodoTest(req,res,verify){
    if(!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(dodoSign(payload))))return send(res,403,{error:'Invalid test receipt'});
    const b=JSON.parse(Buffer.from(payload,'base64url').toString());
    if(b.owner!==user.id||!Number.isFinite(b.exp)||b.exp<Date.now()||!dodoId(b.id,'cks_'))return send(res,403,{error:'Test receipt expired or not owned'});
-   const session=await dodoApi('/checkouts/'+encodeURIComponent(b.id));
-   if(session.id!==b.id)throw Error('Unexpected session');
-   if(session.payment_status!=='succeeded')return send(res,200,{test:true,paymentStatus:session.payment_status||'pending',testPro:false,proGranted:false});
-   if(!dodoId(session.payment_id,'pay_')||dodoEmailOf(session.customer_email)!==dodoEmail)throw Error('Unexpected payment ownership');
-   const p=await dodoApi('/payments/'+encodeURIComponent(session.payment_id));
-   if(p.payment_id!==session.payment_id||p.checkout_session_id!==b.id||p.status!=='succeeded'||p.currency!=='USD'||p.total_amount!==1999||!dodoId(p.subscription_id,'sub_')||dodoEmailOf(p.customer?.email)!==dodoEmail)throw Error('Unexpected payment details');
-   const s=await dodoApi('/subscriptions/'+encodeURIComponent(p.subscription_id));
-   if(s.subscription_id!==p.subscription_id||s.product_id!==dodoProduct||s.customer?.customer_id!==p.customer?.customer_id||!dodoId(s.customer?.customer_id,'cus_')||s.quantity!==1||s.currency!=='USD'||s.payment_frequency_count!==1||s.payment_frequency_interval!=='Month'||s.tax_inclusive!==true||s.trial_period_days!==0)throw Error('Unexpected subscription details');
-   const testPro=s.status==='active'&&Date.parse(s.next_billing_date)>Date.now();
-   return send(res,200,{test:true,paymentStatus:p.status,subscriptionStatus:s.status,testPro,proGranted:false,nextBillingDate:s.next_billing_date,cancelAtPeriodEnd:s.cancel_at_next_billing_date===true});
+   const binding=await dodoBind(b.id,user.id);
+   return send(res,200,await dodoReconcile(binding));
   }
   const now=Date.now();if(now-(dodoLimits.get(user.id)||0)<15000)return send(res,429,{error:'Wait before creating another test checkout'});
   dodoLimits.set(user.id,now);
   const session=await dodoApi('/checkouts',{method:'POST',body:JSON.stringify({product_cart:[{product_id:dodoProduct,quantity:1}],customer:{email:dodoEmail,name:'CoatLedger Test'},return_url:origin+'/?dodo-test=1',metadata:{coatledger_test:'true'}})});
   if(!dodoId(session.session_id,'cks_'))throw Error('Unexpected checkout session');
   const url=dodoCheckoutURL(session.checkout_url);
+  await dodoBind(session.session_id,user.id);
   const payload=Buffer.from(JSON.stringify({owner:user.id,id:session.session_id,exp:now+30*86400000})).toString('base64url');
   return send(res,200,{test:true,url,token:payload+'.'+dodoSign(payload)});
  }catch(e){console.warn('Dodo test request failed');return send(res,503,{error:'Dodo test service temporarily unavailable; check backend logs and test settings'});}
 }
-// Signature validation follows Standard Webhooks. Diagnostic only, no access mutations.
+// Signature validation follows Standard Webhooks. Only sandbox entitlements may change.
 function dodoVerifyWebhook(raw,headers,secretValue,now=Date.now()){
  const id=headers['webhook-id'],ts=headers['webhook-timestamp'],sig=headers['webhook-signature'];
  if(typeof id!=='string'||!id||typeof ts!=='string'||!/^\d{1,12}$/.test(ts)||Math.abs(now/1000-Number(ts))>300||typeof sig!=='string'||!secretValue.startsWith('whsec_'))return false;
@@ -455,7 +500,7 @@ async function dodoTestWebhook(req,res){
   const e=JSON.parse(raw.toString('utf8'));
   if(typeof e.type!=='string'||! /^[a-z_.]{1,80}$/.test(e.type))return send(res,400,{error:'Invalid event'});
   console.log(JSON.stringify({event:'dodo_test_webhook_verified',type:e.type}));
-  return send(res,200,{received:true,test:true,proGranted:false});
+  try{const reconciled=await dodoApplyTestEvent(e);return send(res,200,{received:true,test:true,proGranted:false,reconciled});}catch{console.warn('Dodo test entitlement reconciliation failed');return send(res,503,{error:'Test reconciliation failed; retry delivery'});}
  }catch{return send(res,400,{error:'Invalid webhook request'});}
 }
 
@@ -463,6 +508,7 @@ http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
  if(path==='/api/dodo/test-checkout')return dodoTest(req,res,false);
  if(path==='/api/dodo/test-verify')return dodoTest(req,res,true);
+ if(path==='/api/dodo/test-status')return dodoTest(req,res,'status');
  if(path==='/api/dodo/test-webhook')return dodoTestWebhook(req,res);
  if(path==='/api/ziina/checkout')return ziinaLiveRequest(req,res,'checkout');
  if(path==='/api/ziina/sync')return ziinaLiveRequest(req,res,'sync');

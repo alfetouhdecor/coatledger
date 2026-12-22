@@ -19,16 +19,20 @@ Use sandbox API permissions: Checkout Sessions Write, Payments Read, Subscriptio
 In Dodo Test mode, Developer > Webhooks, create the endpoint:
 https://coatledger-api.onrender.com/api/dodo/test-webhook
 
-Choose payment.succeeded, payment.failed and subscription lifecycle events (active, renewed, cancelled, failed, expired, on_hold and other available status changes). Save the signing secret privately in the backend environment. The endpoint validates Standard Webhooks signatures and timestamps and records event types in Render logs; it does not alter any entitlements. It does not yet durably persist or deduplicate events.
+Choose payment.succeeded, payment.failed and subscription lifecycle events (active, renewed, cancelled, failed, expired, on_hold and other available status changes). Save the signing secret privately in the backend environment. The endpoint validates Standard Webhooks signatures and timestamps and re-fetches actual Dodo state for server-bound test checkouts. Unknown/example IDs do not grant access. Repeated delivery reconciles the same checkout row; event IDs are not separately persisted. The production entitlement tables are untouched.
 
 ## QA (after reviewed merge/deploy)
 
 1. Confirm existing billing configuration and normal upgrade flow remain unchanged.
 2. Open https://coatledger.onrender.com/?dodo-test=1 and sign in with the configured confirmed test email.
 3. Select Start test checkout, use only Dodo sandbox test cards, and verify a $19.99 USD test checkout.
-4. Return to the same browser tab and select Verify / refresh test subscription. The backend re-fetches the session, payment and subscription; it validates ownership, amount, product and monthly billing settings. Test Pro is an isolated preview, not real access.
+4. Return to the same browser tab and select Verify / refresh test subscription. The backend re-fetches the session, payment and subscription; it validates ownership, amount, product and monthly billing settings. Test Pro is an isolated, persistent preview, not real access. The page automatically verifies a prior signed receipt on return and polls the saved status every 15 seconds while visible.
 5. Use Dodo sandbox dashboard to exercise cancellation/renewal and refresh the test subscription. Check webhook delivery and Render diagnostic logs.
 6. Confirm another account, modified receipt, invalid webhook signature, expired webhook timestamp and live-mode config are rejected.
 7. Confirm that actual production Pro entitlements never change.
 
-Before any live rollout: complete merchant verification, check licensing compliance, design persistent provider-specific entitlement storage and idempotent lifecycle processing, verify refunds and portal ownership, add duplicate-charge prevention, and run full end-to-end QA. Never switch the existing production billing route or replace its credentials without a separate reviewed release.
+Before any live rollout: complete merchant verification, check licensing compliance, design separate live entitlement storage and durable live event processing, verify refunds and portal ownership, add duplicate-charge prevention, and run full end-to-end QA. Never switch the existing production billing route or replace its credentials without a separate reviewed release.
+
+## Sandbox database schema
+
+Applied migration: dodo_test_checkout_entitlements. The server-only public.dodo_test_checkouts table binds each checkout to an auth.users ID, with unique payment and subscription IDs, status, next_billing_at, cancel_at_period_end, and observed_at. RLS enabled; anon/authenticated privileges revoked; service_role has select/insert/update only. No production RLS policies changed. Refund-specific access revocation and live entitlements remain unimplemented.

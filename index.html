@@ -463,11 +463,27 @@ if(new URLSearchParams(location.search).get('dodo-test')==='1'){
   if(u.origin!=='https://test.checkout.dodopayments.com'||u.username||u.password||u.port||!u.pathname.startsWith('/session/')||typeof result.token!=='string')throw Error('Invalid test checkout response');
   sessionStorage.setItem(receiptKey,result.token);location.assign(u.href);
  }catch(e){info.textContent=e.message||'Checkout failed.';}finally{start.disabled=false;verify.disabled=false;}};
- verify.onclick=async()=>{start.disabled=true;verify.disabled=true;info.textContent='Checking subscription directly with Dodo…';try{
-  const token=sessionStorage.getItem(receiptKey);if(!token)throw Error('Start a test checkout in this browser first.');
-  const result=await callDodoTest('test-verify',{token});
+ let checking=false;
+ function renderTestStatus(result){
   info.textContent='Payment: '+result.paymentStatus+' · Subscription: '+(result.subscriptionStatus||'not yet active')+' · Test Pro: '+(result.testPro?'active':'inactive')+(result.cancelAtPeriodEnd?' · Cancellation scheduled':'')+' · Production Pro unchanged.';
- }catch(e){info.textContent=e.message||'Verification failed.';}finally{start.disabled=false;verify.disabled=false;}};
+ }
+ async function refreshDodoTest(reconcile=false,quiet=false){
+  if(checking||start.disabled)return;
+  checking=true;verify.disabled=true;
+  try{
+   if(!quiet)info.textContent='Checking subscription directly with Dodo…';
+   const token=sessionStorage.getItem(receiptKey);
+   const result=reconcile&&token?await callDodoTest('test-verify',{token}):await callDodoTest('test-status');
+   renderTestStatus(result);
+  }catch(e){if(!quiet)info.textContent=e.message||'Verification failed.';}
+  finally{checking=false;verify.disabled=false;}
+ }
+ verify.onclick=()=>refreshDodoTest(true);
+ // On return, migrate/verify the signed receipt automatically. On later visits,
+ // display persistent webhook-updated sandbox status even without a receipt.
+ refreshDodoTest(true);
+ const poll=setInterval(()=>{if(!document.hidden)refreshDodoTest(false,true);},15000);
+ window.addEventListener('pagehide',()=>clearInterval(poll),{once:true});
 }
 
 if(new URLSearchParams(location.search).get('ziina-test')==='1'){
