@@ -628,12 +628,29 @@ function dodoLiveStatus(subscription,payment,until){
  if(!Array.isArray(payment.disputes)||payment.disputes.length)return 'review_required';
  return until?'active':'review_required';
 }
+// Hosted checkout sessions expire after 24h. Only release an unpaid
+// reservation after an extra hour and an authoritative no-payment lookup.
+function dodoLiveAbandoned(b,session,now=Date.now()){
+ const created=Date.parse(session.created_at);
+ return b.status==='pending'&&!b.payment_id&&!b.subscription_id&&!b.customer_id&&session.id===b.checkout_id&&session.payment_id===null&&session.payment_status===null&&dodoEmailOf(session.customer_email)===b.billing_email&&Number.isFinite(created)&&now-created>=25*60*60*1000;
+}
+function dodoLiveRecoveryMatch(b,p,session){
+ return b.status==='creating'&&!b.checkout_id&&!b.payment_id&&!b.subscription_id&&p.metadata?.coatledger_order===b.id&&p.status==='succeeded'&&dodoId(p.payment_id,'pay_')&&dodoId(p.checkout_session_id,'cks_')&&dodoId(p.subscription_id,'sub_')&&dodoEmailOf(p.customer?.email)===b.billing_email&&session.id===p.checkout_session_id&&session.payment_id===p.payment_id&&session.payment_status==='succeeded'&&dodoEmailOf(session.customer_email)===b.billing_email;
+}
 async function dodoLiveReconcile(b){
  if(!dodoId(b.checkout_id,'cks_'))return b;
  const observed=new Date().toISOString(),id=b.checkout_id;
  const session=await dodoLiveApi('/checkouts/'+encodeURIComponent(id));
  if(session.id!==id)throw Error('Invalid checkout');
- if(session.payment_status!=='succeeded')return b;
+ if(session.payment_status!=='succeeded'){
+  if(dodoLiveAbandoned(b,session)){
+   await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&status=eq.pending&payment_id=is.null&subscription_id=is.null&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'expired',observed_at:observed})});
+   const saved=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&user_id=eq.'+b.user_id);
+   if(saved.length!==1)throw Error('Missing order');
+   return saved[0];
+  }
+  return b;
+ }
  if(!dodoId(session.payment_id,'pay_')||dodoEmailOf(session.customer_email)!==b.billing_email)throw Error('Checkout email mismatch');
  const p=await dodoLiveApi('/payments/'+encodeURIComponent(session.payment_id));
  if(p.payment_id!==session.payment_id||p.checkout_session_id!==id||p.status!=='succeeded'||!dodoId(p.subscription_id,'sub_')||!dodoId(p.customer?.customer_id,'cus_')||dodoEmailOf(p.customer?.email)!==b.billing_email)throw Error('Payment binding mismatch');
@@ -646,8 +663,8 @@ async function dodoLiveReconcile(b){
  const latest=list.items[0].payment_id===p.payment_id?p:await dodoLiveApi('/payments/'+encodeURIComponent(list.items[0].payment_id));
  if(latest.payment_id!==list.items[0].payment_id||latest.status!=='succeeded'||latest.subscription_id!==s.subscription_id||latest.customer?.customer_id!==p.customer.customer_id||dodoEmailOf(latest.customer?.email)!==b.billing_email||!dodoLivePaid(latest,s)||!Number.isFinite(Date.parse(latest.created_at))||!Number.isFinite(Date.parse(p.created_at))||Date.parse(latest.created_at)<Date.parse(p.created_at)||![null,'partial','full'].includes(latest.refund_status))throw Error('Invalid latest payment');
  const until=dodoLivePaidUntil(latest,s);
- const status=dodoLiveStatus(s,latest,until);
- await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({payment_id:p.payment_id,subscription_id:s.subscription_id,customer_id:p.customer.customer_id,status,next_billing_at:until,cancel_at_period_end:s.cancel_at_next_billing_date===true,observed_at:observed})});
+ const status=b.status==='dispute_review'||(Array.isArray(p.disputes)&&p.disputes.length)?'dispute_review':dodoLiveStatus(s,latest,until);
+ await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&status=neq.dispute_review&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({payment_id:p.payment_id,subscription_id:s.subscription_id,customer_id:p.customer.customer_id,status,next_billing_at:until,cancel_at_period_end:s.cancel_at_next_billing_date===true,observed_at:observed})});
  const saved=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&user_id=eq.'+b.user_id);
  if(saved.length!==1||saved[0].subscription_id!==s.subscription_id||saved[0].payment_id!==p.payment_id)throw Error('Entitlement persistence conflict');
  return saved[0];
@@ -687,7 +704,7 @@ async function dodoLiveRequest(req,res,action){
   // Reserve before upstream checkout. Ambiguous failures remain blocked for review.
   try{await dbRequest('dodo_live_orders',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify(order)});}
   catch{return send(res,409,{error:'Another checkout exists. Contact support before paying again.'});}
-  const session=await dodoLiveApi('/checkouts',{method:'POST',body:JSON.stringify({product_cart:[{product_id:dodoLiveProduct,quantity:1}],customer:{email,name:'CoatLedger Customer'},return_url:origin+'/?dodo-payment=1',metadata:{coatledger_order:order.id}})});
+  const session=await dodoLiveApi('/checkouts',{method:'POST',body:JSON.stringify({product_cart:[{product_id:dodoLiveProduct,quantity:1}],customer:{email,name:'CoatLedger Customer'},return_url:origin+'/?dodo-payment=1',cancel_url:origin+'/?dodo-payment=1',metadata:{coatledger_order:order.id}})});
   if(!dodoId(session.session_id,'cks_'))throw Error('Invalid checkout session');
   const url=dodoLiveURL(session.checkout_url);
   await dbRequest('dodo_live_orders?id=eq.'+order.id+'&user_id=eq.'+user.id+'&status=eq.creating',{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({checkout_id:session.session_id,status:'pending'})});
@@ -714,14 +731,40 @@ async function dodoLiveWebhook(req,res){
  }
  try{
   const d=event.data||{};let matches=[];
-  if(event.type==='payment.succeeded'&&dodoId(d.checkout_session_id,'cks_'))matches=await rows('dodo_live_orders?select=*&checkout_id=eq.'+encodeURIComponent(d.checkout_session_id));
+  if(event.type.startsWith('payment.')&&dodoId(d.checkout_session_id,'cks_'))matches=await rows('dodo_live_orders?select=*&checkout_id=eq.'+encodeURIComponent(d.checkout_session_id));
+  // Recover missing checkout binding after a crash only from verified
+  // provider payment metadata and matching session, customer and product.
+  if(!matches.length&&event.type==='payment.succeeded'&&dodoId(d.payment_id,'pay_')){
+   const p=await dodoLiveApi('/payments/'+encodeURIComponent(d.payment_id));
+   if(p.payment_id===d.payment_id&&ziinaUuid(p.metadata?.coatledger_order)&&dodoId(p.checkout_session_id,'cks_')){
+    const candidates=await rows('dodo_live_orders?select=*&id=eq.'+p.metadata.coatledger_order);
+    if(candidates.length===1){
+     const b=candidates[0],session=await dodoLiveApi('/checkouts/'+encodeURIComponent(p.checkout_session_id));
+     if(dodoLiveRecoveryMatch(b,p,session)){
+      const s=await dodoLiveApi('/subscriptions/'+encodeURIComponent(p.subscription_id));
+      if(s.subscription_id!==p.subscription_id||s.product_id!==dodoLiveProduct||s.customer?.customer_id!==p.customer?.customer_id||!dodoLivePaid(p,s))throw Error('Invalid recovery subscription');
+      await dbRequest('dodo_live_orders?id=eq.'+b.id+'&status=eq.creating&checkout_id=is.null',{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({checkout_id:p.checkout_session_id,status:'pending'})});
+      matches=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&checkout_id=eq.'+encodeURIComponent(p.checkout_session_id));
+     }
+    }
+   }
+  }
   if(!matches.length&&(event.type==='refund.succeeded'||event.type.startsWith('dispute.'))&&dodoId(d.payment_id,'pay_')){
    const p=await dodoLiveApi('/payments/'+encodeURIComponent(d.payment_id));
    if(p.payment_id===d.payment_id&&dodoId(p.subscription_id,'sub_'))matches=await rows('dodo_live_orders?select=*&subscription_id=eq.'+encodeURIComponent(p.subscription_id));
   }
   if(!matches.length&&(event.type.startsWith('subscription.')||event.type.startsWith('payment.'))&&dodoId(d.subscription_id,'sub_'))matches=await rows('dodo_live_orders?select=*&subscription_id=eq.'+encodeURIComponent(d.subscription_id));
   if(matches.length>1)throw Error('Conflicting production binding');
-  if(matches.length===1){await dodoLiveReconcile(matches[0]);return send(res,200,{received:true,reconciled:true});}
+  if(matches.length===1){
+   const b=matches[0];
+   if(event.type.startsWith('dispute.')&&dodoId(d.payment_id,'pay_')){
+    const p=await dodoLiveApi('/payments/'+encodeURIComponent(d.payment_id));
+    if(p.payment_id!==d.payment_id||p.subscription_id!==b.subscription_id||!Array.isArray(p.disputes)||!p.disputes.length)throw Error('Unconfirmed dispute');
+    const observed=new Date().toISOString();
+    await dbRequest('dodo_live_orders?id=eq.'+b.id+'&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'dispute_review',observed_at:observed})});
+   }else await dodoLiveReconcile(b);
+   return send(res,200,{received:true,reconciled:true});
+  }
   if(event.type==='payment.succeeded'&&dodoId(d.checkout_session_id,'cks_'))return send(res,503,{error:'Unbound checkout; retry delivery'});
   if(event.type==='refund.succeeded'||event.type.startsWith('dispute.'))return send(res,503,{error:'Unbound refund or dispute; review delivery'});
   return send(res,200,{received:true,reconciled:false});
