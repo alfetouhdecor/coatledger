@@ -8,10 +8,8 @@ async function run(source,BufferImpl,URLImpl){
  const fetchMock=async (url,opts)=>{calls.push({url,method:opts.method||'GET'});return {ok:true,json:async()=>url.endsWith('/me')?{live_mode:true,business_id:'bus_mock'}:catalog}};
  const segment=source.slice(source.indexOf('const DODO_RELEASE_APPROVED='),source.indexOf('inspectDodoLive().finally('));
  const helpers=source.slice(source.indexOf('const dodoCurrency='),source.indexOf('async function dodoLatestPaidPeriod('));
- const load=new Function('process','Buffer','URL','fetch','AbortSignal','send',helpers+segment+"\nreturn {dodoLiveReady,dodoLiveReadiness,inspectDodoLive,dodoLiveApi,dodoLiveCatalog,dodoLivePaid,dodoLivePaidUntil,dodoLiveStatus,dodoLivePro,dodoLiveRequest,dodoLiveWebhook};");
- const prefix=""; // helpers share the actual server lexical dependencies through globals supplied below.
- const execute=new Function('process','Buffer','URL','fetch','AbortSignal','send','db','key','publishable','dodoProduct','dodoKey','dodoId','live','ziinaLiveReady','origin',helpers+segment+"\nreturn {dodoLiveReady,dodoLiveReadiness,inspectDodoLive,dodoLiveApi,dodoLiveCatalog,dodoLivePaid,dodoLivePaidUntil,dodoLiveStatus,dodoLivePro,dodoLiveRequest,dodoLiveWebhook};");
- const api=execute({env},BufferImpl,URLImpl,fetchMock,{timeout:()=>undefined},(_r,status,body)=>({status,body}),'db','key','pub','pdt_test','dodo_test_mock',(id,p)=>typeof id==='string'&&id.startsWith(p),false,()=>false,'https://coatledger.onrender.com');
+ const execute=new Function('process','Buffer','URL','fetch','AbortSignal','send','db','key','publishable','dodoProduct','dodoKey','dodoId','live','ziinaLiveReady','origin','dodoBody','dodoVerifyWebhook','console',helpers+segment+"\nreturn {dodoLiveReady,dodoLiveReadiness,inspectDodoLive,dodoLiveApi,dodoLiveCatalog,dodoLivePaid,dodoLivePaidUntil,dodoLiveStatus,dodoLivePro,dodoLiveRequest,dodoLiveWebhook};");
+ const api=execute({env},BufferImpl,URLImpl,fetchMock,{timeout:()=>undefined},(_r,status,body)=>({status,body}),'db','key','pub','pdt_test','dodo_test_mock',(id,p)=>typeof id==='string'&&id.startsWith(p),false,()=>false,'https://coatledger.onrender.com',async req=>req.raw,(_raw,headers)=>headers['mock-signature']==='valid',{log(){},warn(){}});
  const out=[];const check=(name,value)=>{out.push({name,passed:!!value});if(!value)throw Error('Failed: '+name)};
  const s={subscription_id:'sub_mock',status:'active',next_billing_date:'2027-02-01T00:00:00Z',currency:'USD',recurring_pre_tax_amount:1904};
  const p={currency:'USD',total_amount:1999,refund_status:null,disputes:[],service_periods:[{subscription_id:'sub_mock',starts_at:'2027-01-01T00:00:00Z',ends_at:'2027-01-31T00:00:00Z'}]};
@@ -24,11 +22,19 @@ async function run(source,BufferImpl,URLImpl){
  check('provider write blocked',blocked&&calls.length===2);
  const req={method:'POST',headers:{origin:'https://coatledger.onrender.com'}};const res={setHeader(){}};
  for(const action of ['checkout','sync','portal'])check(action+' endpoint locked',(await api.dodoLiveRequest(req,res,action)).status===503);
- check('production webhook locked',(await api.dodoLiveWebhook(req,res)).status===503);
+ check('unsigned webhook rejected',(await api.dodoLiveWebhook(req,res)).status===401);
+ const signed={...req,headers:{...req.headers,'mock-signature':'valid'},raw:{toString:()=>JSON.stringify({type:'payment.succeeded',data:{}})}};
+ const locked=await api.dodoLiveWebhook(signed,res);
+ check('signed production webhook verified but not processed',locked.status===503&&locked.body.signatureVerified===true&&locked.body.processed===false);
+ check('malformed event rejected',(await api.dodoLiveWebhook({...signed,raw:{toString:()=>'{'}},res)).status===400);
+ check('locked webhook makes no provider calls',calls.length===2);
  check('valid catalog',api.dodoLiveCatalog(catalog));
  check('wrong price rejected',!api.dodoLiveCatalog({...catalog,price:{...catalog.price,price:1998}}));
  check('USD valid amount',api.dodoLivePaid(p,s));
  check('USD underpayment rejected',!api.dodoLivePaid({...p,total_amount:1},s));
+ check('converted charge not confused with settlement proceeds',api.dodoLivePaid({...p,currency:'AED',total_amount:7342,settlement_currency:'USD',settlement_amount:1880},{...s,currency:'AED',recurring_pre_tax_amount:7000}));
+ check('payment method update rejected',!api.dodoLivePaid({...p,is_update_payment_method:true},s));
+ check('multi-subscription charge rejected',!api.dodoLivePaid({...p,is_multi_subscription:true},s));
  check('paid period caps access',api.dodoLivePaidUntil(p,s)==='2027-01-31T00:00:00.000Z');
  check('earlier cancellation caps access',api.dodoLivePaidUntil(p,{...s,next_billing_date:'2027-01-15T00:00:00Z'})==='2027-01-15T00:00:00.000Z');
  check('wrong subscription period rejected',api.dodoLivePaidUntil({...p,service_periods:[{...p.service_periods[0],subscription_id:'sub_other'}]},s)===null);
