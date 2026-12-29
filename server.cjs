@@ -597,7 +597,13 @@ async function inspectDodoLive(){
 async function dodoLiveApi(path,options={}){
  if(!dodoLiveReady())throw Error('Production disabled');
  const response=await fetch('https://live.dodopayments.com'+path,{...options,headers:{Authorization:'Bearer '+dodoLiveKey,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
- if(!response.ok)throw Error('Live Dodo API failed');
+ if(!response.ok){
+  const operation=path.startsWith('/checkouts/')?(path.endsWith('/expire')?'checkout_expire':'checkout_read'):path.startsWith('/payments?')?'payment_list':path.startsWith('/payments/')?'payment_read':path.startsWith('/subscriptions/')?'subscription_read':path.startsWith('/products/')?'product_read':path==='/checkouts'?'checkout_create':path==='/me'?'credential_read':'other';
+  let code='unknown';
+  try{const body=await response.json();const candidate=body.code||body.error_code;if(typeof candidate==='string'&&/^[A-Z0-9_]{1,64}$/.test(candidate))code=candidate;}catch{}
+  console.warn(JSON.stringify({event:'dodo_live_api_failure',operation,httpStatus:response.status,code}));
+  throw Error('Live Dodo API failed');
+ }
  return response.json();
 }
 function dodoLiveCatalog(product){
@@ -802,7 +808,21 @@ async function dodoLiveWebhook(req,res){
  }catch{console.warn(JSON.stringify({event:'dodo_live_reconciliation_failed'}));return send(res,503,{error:'Retry delivery'});}
 }
 
-inspectDodoLive().finally(()=>console.log(JSON.stringify({event:'dodo_live_readiness',...dodoLiveReadiness,livePaymentsEnabled:dodoLiveReady()})));
+inspectDodoLive().finally(async()=>{
+ console.log(JSON.stringify({event:'dodo_live_readiness',...dodoLiveReadiness,livePaymentsEnabled:dodoLiveReady()}));
+ // One explicitly requested recovery of the QA account's known pending order.
+ // No new checkout, no charge, no general scan. All original checks still apply.
+ const target=String(process.env.DODO_LIVE_QA_RECOVERY_ORDER||'');
+ if(!dodoLiveReady()||!ziinaUuid(target))return;
+ try{
+  const records=await rows('dodo_live_orders?select=*&id=eq.'+target+'&status=eq.pending');
+  if(records.length!==1||records[0].billing_email!==dodoLiveQAEmail){console.log(JSON.stringify({event:'dodo_qa_recovery',result:'no_matching_pending_order'}));return;}
+  const order=records[0],session=await dodoLiveApi('/checkouts/'+encodeURIComponent(order.checkout_id));
+  if(session.payment_status!=='failed'){console.log(JSON.stringify({event:'dodo_qa_recovery',result:'provider_not_failed'}));return;}
+  const result=await dodoLiveFailedInitial(order,session,new Date().toISOString());
+  console.log(JSON.stringify({event:'dodo_qa_recovery',result:result?.status==='failed'?'released':'not_released'}));
+ }catch{console.warn(JSON.stringify({event:'dodo_qa_recovery',result:'error'}));}
+});
 
 http.createServer(async (req,res)=>{
  const path = new URL(req.url,'http://localhost').pathname;
