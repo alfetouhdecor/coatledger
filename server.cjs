@@ -566,13 +566,16 @@ async function dodoTestWebhook(req,res){
 
 // Production Dodo is isolated from all test and other-provider records.
 // This interlock must be changed in a reviewed release after domain approval.
-const DODO_RELEASE_APPROVED=false;
+const DODO_RELEASE_APPROVED=true;
+// Private controlled release: no public checkout until a separate reviewed launch.
+const dodoLiveQAEmail=String(process.env.DODO_LIVE_QA_EMAIL||'').trim().toLowerCase();
+const dodoLiveCheckoutAllowed=email=>!!dodoLiveQAEmail&&email===dodoLiveQAEmail;
 const dodoLiveKey=process.env.DODO_LIVE_API_KEY||'';
 const dodoLiveProduct=process.env.DODO_LIVE_PRODUCT_ID||'';
 const dodoLiveSecret=process.env.DODO_LIVE_WEBHOOK_KEY||'';
 const dodoLiveConfigValid=()=>!!(dodoLiveKey.startsWith('dodo_live_')&&dodoId(dodoLiveProduct,'pdt_')&&/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(dodoLiveSecret)&&Buffer.from(dodoLiveSecret.slice(6),'base64').length>=16&&db&&key&&publishable&&dodoLiveProduct!==dodoProduct&&dodoLiveSecret!==process.env.DODO_PAYMENTS_WEBHOOK_KEY&&dodoLiveKey!==dodoKey);
 const dodoLiveReadiness={credentialsVerified:false,productVerified:false,signingSecretFormatValid:false,check:'pending'};
-const dodoLiveReady=()=>!!(DODO_RELEASE_APPROVED&&process.env.DODO_LIVE_ENABLED==='true'&&dodoLiveConfigValid()&&dodoLiveReadiness.credentialsVerified&&dodoLiveReadiness.productVerified&&!live&&!ziinaLiveReady());
+const dodoLiveReady=()=>!!(DODO_RELEASE_APPROVED&&!!dodoLiveQAEmail&&process.env.DODO_LIVE_ENABLED==='true'&&dodoLiveConfigValid()&&dodoLiveReadiness.credentialsVerified&&dodoLiveReadiness.productVerified&&!live&&!ziinaLiveReady());
 // This read-only probe is deliberately independent of checkout enablement.
 // Fixed routes only; never expose credentials, identities or provider response bodies.
 async function inspectDodoLive(){
@@ -683,6 +686,7 @@ async function dodoLiveRequest(req,res,action){
   if(!auth.ok)return send(res,401,{error:'Sign in again'});
   const user=await auth.json(),email=dodoEmailOf(user.email);
   if(!ziinaUuid(user.id)||!user.email_confirmed_at||!email)return send(res,403,{error:'Confirmed account required'});
+  if(action==='checkout'&&!dodoLiveCheckoutAllowed(email))return send(res,403,{error:'Paid checkout is currently available only for private testing.'});
   if(action==='portal'){
    // Static portal requires the customer's purchase-email verification at Dodo.
    // No customer ID or bearer portal token is accepted from the browser.
@@ -797,7 +801,7 @@ http.createServer(async (req,res)=>{
  if(req.method==='GET'&&path==='/api/billing/config'){
   if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
   res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
-  if(dodoLiveReady())return send(res,200,{provider:'dodo',mode:'live',checkoutEnabled:true,clientToken:null});
+  if(dodoLiveReady())return send(res,200,{provider:'dodo',mode:'live',checkoutEnabled:true,qaOnly:true,clientToken:null});
   if(ziinaLiveReady())return send(res,200,{provider:'ziina',mode:'live',checkoutEnabled:true,clientToken:null});
   return send(res,200,{provider:'paddle',mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
  }
