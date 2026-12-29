@@ -569,7 +569,9 @@ async function dodoTestWebhook(req,res){
 const DODO_RELEASE_APPROVED=true;
 // Private controlled release: no public checkout until a separate reviewed launch.
 const dodoLiveQAEmail=String(process.env.DODO_LIVE_QA_EMAIL||'').trim().toLowerCase();
-const dodoLiveCheckoutAllowed=email=>!!dodoLiveQAEmail&&email===dodoLiveQAEmail;
+const dodoLivePublicEnabled=()=>process.env.DODO_LIVE_PUBLIC_ENABLED==='true';
+const dodoLiveCheckoutAllowed=email=>!!email&&(dodoLivePublicEnabled()||!!dodoLiveQAEmail&&email===dodoLiveQAEmail);
+const dodoEarlyAccessAccepted=headers=>headers['x-coatledger-early-access']==='accepted-v1';
 const dodoLiveKey=process.env.DODO_LIVE_API_KEY||'';
 const dodoLiveProduct=process.env.DODO_LIVE_PRODUCT_ID||'';
 const dodoLiveSecret=process.env.DODO_LIVE_WEBHOOK_KEY||'';
@@ -710,7 +712,7 @@ async function dodoLiveReconcile(b){
 async function dodoLiveRequest(req,res,action){
  if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
  res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
- res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+ res.setHeader('Access-Control-Allow-Methods','POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-CoatLedger-Early-Access');
  if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
  if(req.method!=='POST')return send(res,405,{error:'Method not allowed'});
  if(!dodoLiveReady())return send(res,503,{error:'Dodo live billing disabled'});
@@ -721,7 +723,8 @@ async function dodoLiveRequest(req,res,action){
   if(!auth.ok)return send(res,401,{error:'Sign in again'});
   const user=await auth.json(),email=dodoEmailOf(user.email);
   if(!ziinaUuid(user.id)||!user.email_confirmed_at||!email)return send(res,403,{error:'Confirmed account required'});
-  if(action==='checkout'&&!dodoLiveCheckoutAllowed(email))return send(res,403,{error:'Paid checkout is currently available only for private testing.'});
+  if(action==='checkout'&&!dodoLiveCheckoutAllowed(email))return send(res,403,{error:'Public paid checkout is not open yet.'});
+  if(action==='checkout'&&dodoLivePublicEnabled()&&!dodoEarlyAccessAccepted(req.headers))return send(res,428,{error:'Please refresh the page and acknowledge the early-access billing notice before continuing.'});
   if(action==='portal'){
    // Static portal requires the customer's purchase-email verification at Dodo.
    // No customer ID or bearer portal token is accepted from the browser.
@@ -813,7 +816,7 @@ async function dodoLiveWebhook(req,res){
 }
 
 inspectDodoLive().finally(async()=>{
- console.log(JSON.stringify({event:'dodo_live_readiness',...dodoLiveReadiness,livePaymentsEnabled:dodoLiveReady()}));
+ console.log(JSON.stringify({event:'dodo_live_readiness',...dodoLiveReadiness,livePaymentsEnabled:dodoLiveReady(),publicCheckoutEnabled:dodoLiveReady()&&dodoLivePublicEnabled()}));
  // One explicitly requested recovery of the QA account's known pending order.
  // No new checkout, no charge, no general scan. All original checks still apply.
  const target=String(process.env.DODO_LIVE_QA_RECOVERY_ORDER||'');
@@ -850,7 +853,7 @@ http.createServer(async (req,res)=>{
  if(req.method==='GET'&&path==='/api/billing/config'){
   if(req.headers.origin!==origin)return send(res,403,{error:'Origin not allowed'});
   res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');
-  if(dodoLiveReady())return send(res,200,{provider:'dodo',mode:'live',checkoutEnabled:true,qaOnly:true,clientToken:null});
+  if(dodoLiveReady())return send(res,200,{provider:'dodo',mode:'live',checkoutEnabled:true,qaOnly:!dodoLivePublicEnabled(),earlyAccess:dodoLivePublicEnabled(),clientToken:null});
   if(ziinaLiveReady())return send(res,200,{provider:'ziina',mode:'live',checkoutEnabled:true,clientToken:null});
   return send(res,200,{provider:'paddle',mode,checkoutEnabled:checkoutConfigured(),clientToken:live&&checkoutConfigured()?process.env.PADDLE_LIVE_CLIENT_TOKEN:null});
  }
