@@ -602,7 +602,7 @@ async function dodoLiveApi(path,options={}){
   let code='unknown';
   try{const body=await response.json();const candidate=body.code||body.error_code;if(typeof candidate==='string'&&/^[A-Z0-9_]{1,64}$/.test(candidate))code=candidate;}catch{}
   console.warn(JSON.stringify({event:'dodo_live_api_failure',operation,httpStatus:response.status,code}));
-  throw Error('Live Dodo API failed');
+  throw Object.assign(Error('Live Dodo API failed'),{providerStatus:response.status,providerCode:code});
  }
  return response.json();
 }
@@ -657,9 +657,13 @@ async function dodoLiveFailedInitial(b,session,observed){
  const validSub=x=>x.subscription_id===p.subscription_id&&x.status==='failed'&&x.product_id===dodoLiveProduct&&x.customer?.customer_id===p.customer.customer_id&&dodoEmailOf(x.customer?.email)===b.billing_email&&x.metadata?.coatledger_order===b.id;
  if(!validSub(await dodoLiveApi(subPath)))return null;
  const path='/checkouts/'+encodeURIComponent(b.checkout_id);
- if(!(Number.isFinite(Date.parse(session.expires_at))&&Date.parse(session.expires_at)<=Date.now()))await dodoLiveApi(path+'/expire',{method:'POST'});
+ let consumed=false;
+ if(!(Number.isFinite(Date.parse(session.expires_at))&&Date.parse(session.expires_at)<=Date.now())){
+  try{await dodoLiveApi(path+'/expire',{method:'POST'});}
+  catch(e){if(e.providerStatus!==409||e.providerCode!=='CHECKOUT_SESSION_NOT_OPEN')throw e;consumed=true;}
+ }
  const closed=await dodoLiveApi(path);
- if(closed.id!==b.checkout_id||closed.payment_id!==p.payment_id||closed.payment_status!=='failed'||dodoEmailOf(closed.customer_email)!==b.billing_email||!Number.isFinite(Date.parse(closed.expires_at))||Date.parse(closed.expires_at)>Date.now())return null;
+ if(closed.id!==b.checkout_id||closed.payment_id!==p.payment_id||closed.payment_status!=='failed'||dodoEmailOf(closed.customer_email)!==b.billing_email||(!consumed&&(!Number.isFinite(Date.parse(closed.expires_at))||Date.parse(closed.expires_at)>Date.now())))return null;
  if(!validPayment(await dodoLiveApi(paymentPath))||!validSub(await dodoLiveApi(subPath)))return null;
  const list=await dodoLiveApi('/payments?subscription_id='+encodeURIComponent(p.subscription_id)+'&page_size=2&page_number=0');
  if(!Array.isArray(list.items)||list.items.length!==1||list.items[0].payment_id!==p.payment_id||list.items[0].status!=='failed')return null;
