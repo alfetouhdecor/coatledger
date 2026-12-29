@@ -8,12 +8,17 @@ async function run(source,BufferImpl,URLImpl){
  const fetchMock=async (url,opts)=>{calls.push({url,method:opts.method||'GET'});return {ok:true,json:async()=>url.endsWith('/me')?{live_mode:true,business_id:'bus_mock'}:catalog}};
  const segment=source.slice(source.indexOf('const DODO_RELEASE_APPROVED='),source.indexOf('inspectDodoLive().finally(')).replace(/const DODO_RELEASE_APPROVED=(?:true|false);/,'const DODO_RELEASE_APPROVED=false;');
  const helpers=source.slice(source.indexOf('const dodoCurrency='),source.indexOf('async function dodoLatestPaidPeriod('));
- const execute=new Function('process','Buffer','URL','fetch','AbortSignal','send','db','key','publishable','dodoProduct','dodoKey','dodoId','dodoEmailOf','live','ziinaLiveReady','origin','dodoBody','dodoVerifyWebhook','console',helpers+segment+"\nreturn {dodoLiveCheckoutAllowed,dodoLiveReady,dodoLiveReadiness,inspectDodoLive,dodoLiveApi,dodoLiveCatalog,dodoLivePaid,dodoLivePaidUntil,dodoLiveStatus,dodoLivePro,dodoLiveAbandoned,dodoLiveRecoveryMatch,dodoLiveRequest,dodoLiveWebhook};");
+ const execute=new Function('process','Buffer','URL','fetch','AbortSignal','send','db','key','publishable','dodoProduct','dodoKey','dodoId','dodoEmailOf','live','ziinaLiveReady','origin','dodoBody','dodoVerifyWebhook','console',helpers+segment+"\nreturn {dodoLiveCheckoutAllowed,dodoLivePublicEnabled,dodoEarlyAccessAccepted,dodoLiveReady,dodoLiveReadiness,inspectDodoLive,dodoLiveApi,dodoLiveCatalog,dodoLivePaid,dodoLivePaidUntil,dodoLiveStatus,dodoLivePro,dodoLiveAbandoned,dodoLiveRecoveryMatch,dodoLiveRequest,dodoLiveWebhook};");
  const api=execute({env},BufferImpl,URLImpl,fetchMock,{timeout:()=>undefined},(_r,status,body)=>({status,body}),'db','key','pub','pdt_test','dodo_test_mock',(id,p)=>typeof id==='string'&&id.startsWith(p),v=>String(v||'').trim().toLowerCase(),false,()=>false,'https://coatledger.onrender.com',async req=>req.raw,(_raw,headers)=>headers['mock-signature']==='valid',{log(){},warn(){}});
  const out=[];const check=(name,value)=>{out.push({name,passed:!!value});if(!value)throw Error('Failed: '+name)};
  const s={subscription_id:'sub_mock',status:'active',next_billing_date:'2027-02-01T00:00:00Z',currency:'USD',recurring_pre_tax_amount:1904};
  const p={currency:'USD',total_amount:1999,refund_status:null,disputes:[],service_periods:[{subscription_id:'sub_mock',starts_at:'2027-01-01T00:00:00Z',ends_at:'2027-01-31T00:00:00Z'}]};
  check('private checkout accepts only the configured tester',api.dodoLiveCheckoutAllowed('qa@example.invalid')&&!api.dodoLiveCheckoutAllowed('other@example.invalid')&&!api.dodoLiveCheckoutAllowed(''));
+ env.DODO_LIVE_PUBLIC_ENABLED='true';
+ check('public checkout allows confirmed customer email',api.dodoLivePublicEnabled()&&api.dodoLiveCheckoutAllowed('other@example.invalid')&&!api.dodoLiveCheckoutAllowed(''));
+ check('early-access acknowledgement is required',api.dodoEarlyAccessAccepted({'x-coatledger-early-access':'accepted-v1'})&&!api.dodoEarlyAccessAccepted({})&&!api.dodoEarlyAccessAccepted({'x-coatledger-early-access':'wrong'}));
+ env.DODO_LIVE_PUBLIC_ENABLED='false';
+ check('pausing public checkout preserves private mode',!api.dodoLivePublicEnabled()&&api.dodoLiveCheckoutAllowed('qa@example.invalid')&&!api.dodoLiveCheckoutAllowed('other@example.invalid'));
  check('release disabled even when environment requests activation',!api.dodoLiveReady());
  await api.inspectDodoLive();
  check('read-only credential and product verification',api.dodoLiveReadiness.credentialsVerified&&api.dodoLiveReadiness.productVerified);
