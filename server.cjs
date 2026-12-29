@@ -640,12 +640,37 @@ function dodoLiveAbandoned(b,session,now=Date.now()){
 function dodoLiveRecoveryMatch(b,p,session){
  return b.status==='creating'&&!b.checkout_id&&!b.payment_id&&!b.subscription_id&&p.metadata?.coatledger_order===b.id&&p.status==='succeeded'&&dodoId(p.payment_id,'pay_')&&dodoId(p.checkout_session_id,'cks_')&&dodoId(p.subscription_id,'sub_')&&dodoEmailOf(p.customer?.email)===b.billing_email&&session.id===p.checkout_session_id&&session.payment_id===p.payment_id&&session.payment_status==='succeeded'&&dodoEmailOf(session.customer_email)===b.billing_email;
 }
+// Release only a provider-confirmed, unpaid initial subscription failure.
+async function dodoLiveFailedInitial(b,session,observed){
+ if(b.status!=='pending'||b.payment_id||b.subscription_id||b.customer_id||session.id!==b.checkout_id||session.payment_status!=='failed'||!dodoId(session.payment_id,'pay_')||dodoEmailOf(session.customer_email)!==b.billing_email)return null;
+ const paymentPath='/payments/'+encodeURIComponent(session.payment_id);
+ const validPayment=p=>p.payment_id===session.payment_id&&p.checkout_session_id===b.checkout_id&&p.status==='failed'&&p.retry_attempt===0&&p.metadata?.coatledger_order===b.id&&dodoId(p.subscription_id,'sub_')&&dodoId(p.customer?.customer_id,'cus_')&&dodoEmailOf(p.customer?.email)===b.billing_email;
+ const p=await dodoLiveApi(paymentPath);
+ if(!validPayment(p))return null;
+ const subPath='/subscriptions/'+encodeURIComponent(p.subscription_id);
+ const validSub=x=>x.subscription_id===p.subscription_id&&x.status==='failed'&&x.product_id===dodoLiveProduct&&x.customer?.customer_id===p.customer.customer_id&&dodoEmailOf(x.customer?.email)===b.billing_email&&x.metadata?.coatledger_order===b.id;
+ if(!validSub(await dodoLiveApi(subPath)))return null;
+ const path='/checkouts/'+encodeURIComponent(b.checkout_id);
+ if(!(Number.isFinite(Date.parse(session.expires_at))&&Date.parse(session.expires_at)<=Date.now()))await dodoLiveApi(path+'/expire',{method:'POST'});
+ const closed=await dodoLiveApi(path);
+ if(closed.id!==b.checkout_id||closed.payment_id!==p.payment_id||closed.payment_status!=='failed'||dodoEmailOf(closed.customer_email)!==b.billing_email||!Number.isFinite(Date.parse(closed.expires_at))||Date.parse(closed.expires_at)>Date.now())return null;
+ if(!validPayment(await dodoLiveApi(paymentPath))||!validSub(await dodoLiveApi(subPath)))return null;
+ const list=await dodoLiveApi('/payments?subscription_id='+encodeURIComponent(p.subscription_id)+'&page_size=2&page_number=0');
+ if(!Array.isArray(list.items)||list.items.length!==1||list.items[0].payment_id!==p.payment_id||list.items[0].status!=='failed')return null;
+ await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&status=eq.pending&payment_id=is.null&subscription_id=is.null&customer_id=is.null&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'failed',observed_at:observed})});
+ const saved=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&user_id=eq.'+b.user_id);
+ if(saved.length!==1)throw Error('Missing failed order');
+ if(saved[0].status==='failed')console.log(JSON.stringify({event:'dodo_live_failed_checkout_released'}));
+ return saved[0];
+}
 async function dodoLiveReconcile(b){
  if(!dodoId(b.checkout_id,'cks_'))return b;
  const observed=new Date().toISOString(),id=b.checkout_id;
  const session=await dodoLiveApi('/checkouts/'+encodeURIComponent(id));
  if(session.id!==id)throw Error('Invalid checkout');
  if(session.payment_status!=='succeeded'){
+  const failed=await dodoLiveFailedInitial(b,session,observed);
+  if(failed)return failed;
   if(dodoLiveAbandoned(b,session)){
    await dbRequest('dodo_live_orders?id=eq.'+b.id+'&user_id=eq.'+b.user_id+'&status=eq.pending&payment_id=is.null&subscription_id=is.null&observed_at=lt.'+encodeURIComponent(observed),{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({status:'expired',observed_at:observed})});
    const saved=await rows('dodo_live_orders?select=*&id=eq.'+b.id+'&user_id=eq.'+b.user_id);
